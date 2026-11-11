@@ -199,14 +199,24 @@ app.post('/api/transactions', authMiddleware, (req, res) => {
     return res.status(400).json({ error: 'Missing required transaction fields.' });
   }
 
+  const validAccounts = ['fib', 'cihan', 'qi', 'hyperpost', 'cash'];
+  if (!validAccounts.includes(tx.accountId)) {
+    return res.status(400).json({ error: 'Invalid account specified.' });
+  }
+
   if (tx.type === 'transfer') {
-    if (tx.accountId === tx.toAccountId) {
+    if (!tx.toAccountId || tx.accountId === tx.toAccountId) {
       return res.status(400).json({ error: 'Source and destination accounts must be different.' });
+    }
+    if (!validAccounts.includes(tx.toAccountId)) {
+      return res.status(400).json({ error: 'Invalid destination account specified.' });
     }
     const balances = db.getOpeningBalances();
     const allTxs = db.getAllTransactions();
     allTxs.forEach(t => {
-      const amtIQD = Number(t.amountIQD) || (t.currency === 'USD' ? (Number(t.amount) * (Number(t.exchangeRate) || 1500)) : Number(t.amount));
+      const amtIQD = t.currency === 'USD'
+        ? (Number(t.amountIQD) || (Number(t.amount) * (Number(t.exchangeRate) || 1500)))
+        : Number(t.amount);
       if (t.type === 'income') {
         balances[t.accountId] = (balances[t.accountId] || 0) + amtIQD;
       } else if (t.type === 'expense' || t.type === 'withdrawal') {
@@ -230,15 +240,66 @@ app.post('/api/transactions', authMiddleware, (req, res) => {
     }
   }
 
-  const created = db.createTransaction(tx, req.user.name);
-  res.status(201).json({ message: 'Transaction logged.', transaction: created });
+  try {
+    const created = db.createTransaction(tx, req.user.name);
+    res.status(201).json({ message: 'Transaction logged.', transaction: created });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to create transaction.' });
+  }
 });
 
 // Update Transaction
 app.put('/api/transactions/:id', authMiddleware, (req, res) => {
   const { id } = req.params;
-  const updated = db.updateTransaction(id, req.body);
-  res.json({ message: 'Transaction updated.', transaction: updated });
+  const tx = req.body;
+  const validAccounts = ['fib', 'cihan', 'qi', 'hyperpost', 'cash'];
+  if (tx.accountId && !validAccounts.includes(tx.accountId)) {
+    return res.status(400).json({ error: 'Invalid account specified.' });
+  }
+
+  if (tx.type === 'transfer') {
+    if (!tx.toAccountId || tx.accountId === tx.toAccountId) {
+      return res.status(400).json({ error: 'Source and destination accounts must be different.' });
+    }
+    if (!validAccounts.includes(tx.toAccountId)) {
+      return res.status(400).json({ error: 'Invalid destination account specified.' });
+    }
+    const balances = db.getOpeningBalances();
+    const allTxs = db.getAllTransactions();
+    allTxs.forEach(t => {
+      if (t.id === id) return;
+      const amtIQD = t.currency === 'USD'
+        ? (Number(t.amountIQD) || (Number(t.amount) * (Number(t.exchangeRate) || 1500)))
+        : Number(t.amount);
+      if (t.type === 'income') {
+        balances[t.accountId] = (balances[t.accountId] || 0) + amtIQD;
+      } else if (t.type === 'expense' || t.type === 'withdrawal') {
+        balances[t.accountId] = (balances[t.accountId] || 0) - amtIQD;
+      } else if (t.type === 'transfer') {
+        balances[t.accountId] = (balances[t.accountId] || 0) - amtIQD;
+        if (t.toAccountId) {
+          balances[t.toAccountId] = (balances[t.toAccountId] || 0) + amtIQD;
+        }
+      }
+    });
+
+    const rate = Number(tx.exchangeRate) || 1500;
+    const transferIQD = tx.currency === 'USD' ? (Number(tx.amount) * rate) : Number(tx.amount);
+    const available = Number(balances[tx.accountId]) || 0;
+
+    if (transferIQD > available) {
+      return res.status(400).json({
+        error: "Can't be transferred because there is not enough money to transfer in cash or in the cards."
+      });
+    }
+  }
+
+  try {
+    const updated = db.updateTransaction(id, req.body);
+    res.json({ message: 'Transaction updated.', transaction: updated });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to update transaction.' });
+  }
 });
 
 // Delete Transaction

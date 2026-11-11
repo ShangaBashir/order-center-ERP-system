@@ -77,7 +77,7 @@
   <!-- React 18 & ReactDOM & Babel for in-browser JSX parsing -->
   <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
 
   <!-- Lucide Icons standalone script -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -377,6 +377,13 @@
       return `${prefix}_${ts}_${rnd}_${rnd2}`;
     }
 
+    // Exact local date & time helper formatted for <input type="datetime-local"> (YYYY-MM-DDTHH:mm)
+    function getExactLocalIsoString() {
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    }
+
     // ==========================================
     // REST API CLIENT (CONNECTS TO NODE.JS & SQLITE)
     // ==========================================
@@ -497,6 +504,7 @@
           body: JSON.stringify(tx)
         });
         const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to update transaction');
         return data.transaction;
       },
 
@@ -1831,12 +1839,12 @@
         amount: '',
         currency: 'IQD',
         accountId: 'fib',
-        toAccountId: 'cash',
+        toAccountId: 'cihan',
         partner: '',
         category: DEFAULT_CATEGORIES.income[0],
         refNumber: generateNextInvoiceNumber([]),
         notes: '',
-        date: new Date().toISOString().slice(0, 16),
+        date: getExactLocalIsoString(),
         useDefaultRate: true,
         customRate: ''
       });
@@ -1848,7 +1856,7 @@
         toAccountId: 'cihan',
         partner: 'Sarwar',
         notes: 'Account balance rebalancing',
-        date: new Date().toISOString().slice(0, 16),
+        date: getExactLocalIsoString(),
         useDefaultRate: true,
         customRate: ''
       });
@@ -1911,7 +1919,7 @@
         currency: 'IQD',
         accountId: 'fib',
         notes: '',
-        date: new Date().toISOString().slice(0, 16),
+        date: getExactLocalIsoString(),
         useDefaultRate: true,
         customRate: ''
       });
@@ -1921,7 +1929,7 @@
         amount: '',
         accountId: 'fib',
         notes: '',
-        date: new Date().toISOString().slice(0, 16)
+        date: getExactLocalIsoString()
       });
 
       const [loanFilter, setLoanFilter] = useState('all'); // 'all' | 'active'
@@ -1955,7 +1963,7 @@
           currency: 'IQD',
           accountId: 'fib',
           notes: '',
-          date: new Date().toISOString().slice(0, 16),
+          date: getExactLocalIsoString(),
           useDefaultRate: true,
           customRate: ''
         });
@@ -1974,7 +1982,7 @@
           currency: loan.currency || 'IQD',
           accountId: loan.accountId || 'fib',
           notes: loan.notes || '',
-          date: loan.date ? loan.date.slice(0, 16) : new Date().toISOString().slice(0, 16),
+          date: loan.date ? loan.date.slice(0, 16) : getExactLocalIsoString(),
           useDefaultRate: !loan.customRate,
           customRate: loan.customRate || ''
         });
@@ -1988,7 +1996,7 @@
           amount: defaultAmt !== null ? defaultAmt.toString() : loan.remainingAmount.toString(),
           accountId: loan.accountId || 'fib',
           notes: '',
-          date: new Date().toISOString().slice(0, 16)
+          date: getExactLocalIsoString()
         });
       };
 
@@ -2354,7 +2362,7 @@
 
         // Validation for Transfers: Ensure source account has sufficient funds
         if (txForm.type === 'transfer') {
-          if (txForm.accountId === txForm.toAccountId) {
+          if (!txForm.toAccountId || txForm.accountId === txForm.toAccountId) {
             triggerToast(lang === 'ku' ? 'هەژماری سەرچاوە و مەبەست دەبێت جیاواز بن' : 'Source and destination accounts must be different.');
             return;
           }
@@ -2382,33 +2390,41 @@
             accountId: txForm.accountId,
             toAccountId: txForm.type === 'transfer' ? txForm.toAccountId : null,
             partner: txForm.partner || null,
-            category: txForm.category,
+            category: txForm.category || (txForm.type === 'transfer' ? 'Internal Account Rebalance' : 'General Operations'),
             notes: txForm.notes.trim() || (lang === 'ku' ? 'هیچ تێبینییەک نەنووسراوە' : 'No memo provided.'),
-            date: txForm.date
+            date: txForm.date || getExactLocalIsoString()
           };
 
           if (editingTx) {
-            setTransactions((prev) => prev.map((t) => (t.id === editingTx.id ? newTx : t)));
+            let savedTx = newTx;
             if (typeof api !== 'undefined' && api.updateTransaction) {
               try {
-                await api.updateTransaction(editingTx.id, newTx);
+                const resTx = await api.updateTransaction(editingTx.id, newTx);
+                if (resTx) savedTx = resTx;
               } catch (err) {
                 console.warn('[API] Could not update transaction on server:', err);
+                triggerToast(err.message || (lang === 'ku' ? 'هەڵەیەک ڕوویدا لە نوێکردنەوە' : 'Failed to update transaction'));
+                return;
               }
             }
+            setTransactions((prev) => prev.map((t) => (t.id === editingTx.id ? savedTx : t)));
             triggerToast(lang === 'ku' ? 'تۆمارەکە نوێکرایەوە' : 'Transaction updated!');
           } else {
-            setTransactions((prev) => [newTx, ...prev]);
+            let savedTx = newTx;
             if (typeof api !== 'undefined' && api.createTransaction) {
               try {
-                await api.createTransaction(newTx);
+                const resTx = await api.createTransaction(newTx);
+                if (resTx) savedTx = resTx;
               } catch (err) {
                 console.warn('[API] Could not save transaction to server:', err);
+                triggerToast(err.message || (lang === 'ku' ? 'هەڵەیەک ڕوویدا لە تۆمارکردن' : 'Failed to save transaction'));
+                return;
               }
             }
+            setTransactions((prev) => [savedTx, ...prev]);
             triggerToast(
               txForm.type === 'withdrawal'
-                ? (lang === 'ku' ? `ڕاکێشانی دارایی بۆ ${getPartnerName(newTx.partner)} تۆمارکرا` : `Drawing for ${newTx.partner} recorded!`)
+                ? (lang === 'ku' ? `ڕاکێشانی دارایی بۆ ${getPartnerName(savedTx.partner)} تۆمارکرا` : `Drawing for ${savedTx.partner} recorded!`)
                 : (lang === 'ku' ? 'جووڵەی دارایی نوێ تۆمارکرا' : 'Transaction logged!')
             );
           }
@@ -2422,7 +2438,7 @@
         e.preventDefault();
         if (isSubmittingRef.current) return;
         if (!transferForm.amount || Number(transferForm.amount) <= 0) return;
-        if (transferForm.fromAccountId === transferForm.toAccountId) {
+        if (!transferForm.toAccountId || transferForm.fromAccountId === transferForm.toAccountId) {
           triggerToast(lang === 'ku' ? 'هەژماری سەرچاوە و مەبەست دەبێت جیاواز بن' : 'Source and destination accounts must be different.');
           return;
         }
@@ -2450,24 +2466,29 @@
             amountIQD: calcTransferIQD,
             accountId: transferForm.fromAccountId,
             toAccountId: transferForm.toAccountId,
-            partner: transferForm.partner,
+            partner: transferForm.partner || currentUser?.partner || 'Sarwar',
             category: 'Internal Account Rebalance',
             notes: transferForm.notes.trim() || (lang === 'ku' ? 'گواستنەوەی نێوان هەژمارەکان' : 'Internal liquidity transfer.'),
-            date: transferForm.date
+            date: transferForm.date || getExactLocalIsoString()
           };
 
-          setTransactions((prev) => [newTx, ...prev]);
+          let savedTx = newTx;
           if (typeof api !== 'undefined' && api.createTransaction) {
             try {
-              await api.createTransaction(newTx);
+              const resTx = await api.createTransaction(newTx);
+              if (resTx) savedTx = resTx;
             } catch (err) {
               console.warn('[API] Could not save transfer to server:', err);
+              triggerToast(err.message || (lang === 'ku' ? 'هەڵەیەک ڕوویدا لە کاتی گواستنەوە' : 'Failed to execute transfer'));
+              return;
             }
           }
+
+          setTransactions((prev) => [savedTx, ...prev]);
           setIsTransferModalOpen(false);
           triggerToast(lang === 'ku' 
-            ? `پارە گوازرایەوە لە ${ACCOUNTS[newTx.accountId].shortNameKu} بۆ ${ACCOUNTS[newTx.toAccountId].shortNameKu}` 
-            : `Transferred from ${ACCOUNTS[newTx.accountId].shortName} to ${ACCOUNTS[newTx.toAccountId].shortName}!`);
+            ? `پارە گوازرایەوە لە ${ACCOUNTS[savedTx.accountId]?.shortNameKu || savedTx.accountId} بۆ ${ACCOUNTS[savedTx.toAccountId]?.shortNameKu || savedTx.toAccountId}` 
+            : `Transferred from ${ACCOUNTS[savedTx.accountId]?.shortName || savedTx.accountId} to ${ACCOUNTS[savedTx.toAccountId]?.shortName || savedTx.toAccountId}!`);
         } finally {
           isSubmittingRef.current = false;
         }
@@ -2483,12 +2504,12 @@
           amount: '',
           currency: 'IQD',
           accountId: 'fib',
-          toAccountId: 'cash',
+          toAccountId: 'cihan',
           partner: partner || '',
-          category: category || ((categories[type] && categories[type][0]) || 'General'),
+          category: category || ((categories[type] && categories[type][0]) || (type === 'transfer' ? 'Internal Account Rebalance' : 'General')),
           refNumber: autoInvoice,
           notes: '',
-          date: new Date().toISOString().slice(0, 16),
+          date: getExactLocalIsoString(),
           useDefaultRate: true,
           customRate: ''
         });
@@ -2782,15 +2803,6 @@
           }
         } finally {
           isSubmittingRef.current = false;
-        }
-      };
-          triggerToast(lang === 'ku'
-            ? `🎉 قەرزەکە بە تەواوی دانراوە (${formatIQD(toIQD({ ...repayingLoan, amount: repayAmt }))}) لە ${accName}`
-            : `🎉 Loan fully settled! Payment of ${formatIQD(toIQD({ ...repayingLoan, amount: repayAmt }))} completed in ${accName}.`);
-        } else {
-          triggerToast(lang === 'ku'
-            ? `✅ پارەدانی بەشەکی بە سەرکەوتوویی تۆمارکرا (${formatIQD(toIQD({ ...repayingLoan, amount: repayAmt }))}). بڕی ماوە: ${formatIQD(toIQD({ ...repayingLoan, amount: newRemaining }))}`
-            : `✅ Partial repayment of ${formatIQD(toIQD({ ...repayingLoan, amount: repayAmt }))} processed! Remaining debt: ${formatIQD(toIQD({ ...repayingLoan, amount: newRemaining }))}.`);
         }
       };
 
@@ -5297,56 +5309,100 @@
           {/* Header */}
           <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/95 backdrop-blur-md">
             <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
-              <div className="flex items-center justify-between h-16 sm:h-20 gap-2">
+              <div className="flex flex-wrap sm:flex-nowrap items-center justify-between py-2.5 sm:py-0 sm:h-20 gap-2">
                 
                 {/* Brand Logo & Title */}
-                <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
-                  <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl sm:rounded-2xl bg-gradient-to-tr from-[#711612] via-[#8C1E1A] to-[#AB7431] flex items-center justify-center text-white shadow-md sm:shadow-xl shadow-[#711612]/20 shrink-0">
+                <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0 flex-1">
+                  <div className="w-9 h-9 sm:w-12 sm:h-12 rounded-xl sm:rounded-2xl bg-gradient-to-tr from-[#711612] via-[#8C1E1A] to-[#AB7431] flex items-center justify-center text-white shadow-md sm:shadow-xl shadow-[#711612]/20 shrink-0">
                     <Icon name="layers" className="w-5 h-5 sm:w-6 sm:h-6" />
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="text-base sm:text-xl font-black tracking-tight text-[#711612] truncate">
+                      <span className="text-[15px] min-[380px]:text-base sm:text-xl font-black tracking-tight text-[#711612] leading-tight whitespace-nowrap">
                         {t.appTitle}
                       </span>
                     </div>
-                    <p className="text-[11px] sm:text-xs text-slate-500 font-medium hidden sm:block truncate">
+                    <p className="text-[10px] sm:text-xs text-slate-500 font-medium truncate">
                       {t.appSubtitle}
                     </p>
                   </div>
                 </div>
 
-                {/* Quick Actions & Controls */}
-                <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                {/* Mobile Top-Right Compact Controls (Settings + Logout) */}
+                <div className="flex sm:hidden items-center gap-1 shrink-0">
+                  {isAdmin && (
+                    <button
+                      onClick={() => setActiveTab('settings')}
+                      className={`p-2 rounded-xl transition border flex items-center justify-center ${
+                        activeTab === 'settings'
+                          ? 'bg-[#711612] text-white border-[#711612] shadow'
+                          : 'text-slate-600 bg-slate-100 hover:bg-slate-200 hover:text-slate-900 border-slate-200'
+                      }`}
+                      title={t.tabSettings}
+                    >
+                      <Icon name="settings" className="w-4 h-4" />
+                    </button>
+                  )}
+                  <button
+                    onClick={handleLogout}
+                    title="Sign Out of ERP"
+                    className="p-2 text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition border border-transparent hover:border-rose-200"
+                  >
+                    <Icon name="log-out" className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Mobile Quick Action Row (Full width below logo so title next to icon is never squished) */}
+                {isAdmin && (
+                  <div className="sm:hidden w-full grid grid-cols-2 gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => openLoanModal('Sarwar')}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-md shadow-rose-600/20 transition transform active:scale-95"
+                      title={lang === 'ku' ? 'تۆمارکردنی قەرزی هاوبەش' : 'Record Partner Loan'}
+                    >
+                      <Icon name="hand-coins" className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{lang === 'ku' ? '+ قەرزی هاوبەش' : '+ Add Loan'}</span>
+                    </button>
+                    <button
+                      onClick={() => openNewTxModal('income')}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-gradient-to-r from-[#711612] to-[#94201C] hover:from-[#5A0E0B] hover:to-[#7E1A16] text-white font-bold text-xs rounded-xl shadow-md shadow-[#711612]/25 transition transform active:scale-95"
+                    >
+                      <Icon name="plus-circle" className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{t.newTransaction}</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Desktop Quick Actions & Controls */}
+                <div className="hidden sm:flex items-center gap-2.5 shrink-0">
 
                   {isAdmin && (
                     <button
                       type="button"
                       onClick={() => openLoanModal('Sarwar')}
-                      className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 sm:py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm rounded-xl shadow-md sm:shadow-lg shadow-rose-600/20 transition transform active:scale-95"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm rounded-xl shadow-lg shadow-rose-600/20 transition transform active:scale-95"
                       title={lang === 'ku' ? 'تۆمارکردنی قەرزی هاوبەش' : 'Record Partner Loan'}
                     >
                       <Icon name="hand-coins" className="w-4 h-4" />
-                      <span className="hidden sm:inline">{lang === 'ku' ? '+ قەرز' : '+ Add Loan'}</span>
-                      <span className="sm:hidden font-extrabold">{lang === 'ku' ? 'قەرز' : 'Loan'}</span>
+                      <span>{lang === 'ku' ? '+ قەرز' : '+ Add Loan'}</span>
                     </button>
                   )}
 
                   {isAdmin && (
                     <button
                       onClick={() => openNewTxModal('income')}
-                      className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 sm:py-2.5 bg-gradient-to-r from-[#711612] to-[#94201C] hover:from-[#5A0E0B] hover:to-[#7E1A16] text-white font-bold text-xs sm:text-sm rounded-xl shadow-md sm:shadow-lg shadow-[#711612]/25 transition transform active:scale-95"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-gradient-to-r from-[#711612] to-[#94201C] hover:from-[#5A0E0B] hover:to-[#7E1A16] text-white font-bold text-sm rounded-xl shadow-lg shadow-[#711612]/25 transition transform active:scale-95"
                     >
                       <Icon name="plus-circle" className="w-4 h-4" />
-                      <span className="hidden sm:inline">{t.newTransaction}</span>
-                      <span className="sm:hidden font-extrabold">New</span>
+                      <span>{t.newTransaction}</span>
                     </button>
                   )}
 
                   {isAdmin && (
                     <button
                       onClick={() => setActiveTab('settings')}
-                      className={`p-2 sm:p-2.5 rounded-xl transition border flex items-center justify-center ${
+                      className={`p-2.5 rounded-xl transition border flex items-center justify-center ${
                         activeTab === 'settings'
                           ? 'bg-[#711612] text-white border-[#711612] shadow'
                           : 'text-slate-600 bg-slate-100 hover:bg-slate-200 hover:text-slate-900 border-slate-200'
@@ -5358,7 +5414,7 @@
                   )}
 
                   {/* Current User Badge & Logout */}
-                  <div className="flex items-center pl-1 sm:pl-2 border-l border-slate-200">
+                  <div className="flex items-center pl-2 border-l border-slate-200">
                     <button onClick={handleLogout}
                       title="Sign Out of ERP"
                       className="p-2 text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition border border-transparent hover:border-rose-200"
@@ -5629,7 +5685,20 @@
                           <span>{lang === 'ku' ? 'گۆڕینی باڵانسی سەرەتا' : 'Edit Opening Balances'}</span>
                         </button>
                         <button
-                          onClick={() => setIsTransferModalOpen(true)}
+                          onClick={() => {
+                            setTransferForm({
+                              amount: '',
+                              currency: 'IQD',
+                              fromAccountId: 'cash',
+                              toAccountId: 'cihan',
+                              partner: PARTNERS.includes(currentUser?.partner) ? currentUser.partner : 'Sarwar',
+                              notes: 'Account balance rebalancing',
+                              date: getExactLocalIsoString(),
+                              useDefaultRate: true,
+                              customRate: ''
+                            });
+                            setIsTransferModalOpen(true);
+                          }}
                           className="text-xs font-bold text-indigo-600 hover:text-indigo-700 flex items-center gap-1"
                         >
                           <Icon name="arrow-left-right" className="w-3.5 h-3.5" />
@@ -5933,7 +6002,7 @@
 
                 {/* Table & Cards Container */}
                 <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
-                  <div className="p-4 sm:p-5 border-b border-slate-100 flex items-center justify-between">
+                  <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h3 className="text-sm sm:text-base font-bold text-slate-800">{t.masterLedger}</h3>
                       <p className="text-[11px] sm:text-xs text-slate-400">{t.displayingRecords}: {filteredTransactions.length}</p>
@@ -5946,7 +6015,7 @@
                           setDeleteAllError('');
                           setIsDeleteAllModalOpen(true);
                         }}
-                        className="text-xs font-bold text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 px-3 py-1.5 rounded-xl border border-rose-200 transition flex items-center gap-1.5"
+                        className="w-full sm:w-auto justify-center text-xs font-bold text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 px-3 py-2 sm:py-1.5 rounded-xl border border-rose-200 transition flex items-center gap-1.5"
                         title={lang === 'ku' ? 'سڕینەوەی هەموو تۆمارەکان' : 'Wipe All Transactions'}
                       >
                         <Icon name="trash-2" className="w-3.5 h-3.5" />
@@ -6123,7 +6192,9 @@
                                     </span>
                                     <div className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5">
                                       <Icon name="calendar" className="w-3 h-3" />
-                                      {new Date(tx.date).toLocaleDateString()}
+                                      <span>{new Date(tx.date).toLocaleDateString()}</span>
+                                      <span className="text-slate-300">•</span>
+                                      <span>{new Date(tx.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                                     </div>
                                   </td>
 
@@ -6345,11 +6416,11 @@
                         </p>
                       </div>
                       {isAdmin && (
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                           <button
                             type="button"
                             onClick={() => openLoanModal('Sarwar')}
-                            className="px-4 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-xl shadow-sm transition flex items-center gap-1.5"
+                            className="flex-1 sm:flex-initial justify-center px-4 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-xl shadow-sm transition flex items-center gap-1.5"
                             title="Add loan for Sarwar"
                           >
                             <Icon name="hand-coins" className="w-3.5 h-3.5" />
@@ -6358,7 +6429,7 @@
                           <button
                             type="button"
                             onClick={() => openNewTxModal('withdrawal', 'Sarwar', 'Partner Drawing')}
-                            className="px-3.5 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-sm transition flex items-center gap-1.5"
+                            className="flex-1 sm:flex-initial justify-center px-3.5 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-sm transition flex items-center gap-1.5"
                             title={lang === 'ku' ? 'تۆمارکردنی کێشانەوە بۆ سەروەر' : 'Log partner drawing for Sarwar'}
                           >
                             <Icon name="wallet" className="w-3.5 h-3.5" />
@@ -6409,11 +6480,11 @@
                         </p>
                       </div>
                       {isAdmin && (
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                           <button
                             type="button"
                             onClick={() => openLoanModal('Wazham')}
-                            className="px-4 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-xl shadow-sm transition flex items-center gap-1.5"
+                            className="flex-1 sm:flex-initial justify-center px-4 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-xl shadow-sm transition flex items-center gap-1.5"
                             title="Add loan for Wazham"
                           >
                             <Icon name="hand-coins" className="w-3.5 h-3.5" />
@@ -6422,7 +6493,7 @@
                           <button
                             type="button"
                             onClick={() => openNewTxModal('withdrawal', 'Wazham', 'Partner Drawing')}
-                            className="px-3.5 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-sm transition flex items-center gap-1.5"
+                            className="flex-1 sm:flex-initial justify-center px-3.5 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-sm transition flex items-center gap-1.5"
                             title={lang === 'ku' ? 'تۆمارکردنی کێشانەوە بۆ واژام' : 'Log partner drawing for Wazham'}
                           >
                             <Icon name="wallet" className="w-3.5 h-3.5" />
@@ -6980,15 +7051,15 @@
                 </div>
 
                 {/* Users Table Card */}
-                <div className="p-5 rounded-3xl bg-white border border-slate-200 shadow-sm space-y-4">
-                  <div className="flex items-center justify-between">
+                <div className="p-4 sm:p-5 rounded-3xl bg-white border border-slate-200 shadow-sm space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h3 className="text-base font-black text-slate-900">Registered Portal Users</h3>
                       <p className="text-xs text-slate-500">All authenticated identities with access to this ERP instance</p>
                     </div>
                     <button
                       onClick={() => setIsAddUserModalOpen(true)}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-gradient-to-r from-[#711612] to-[#94201C] hover:from-[#5A0E0B] hover:to-[#7E1A16] rounded-xl shadow-md transition transform active:scale-95"
+                      className="w-full sm:w-auto justify-center inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-gradient-to-r from-[#711612] to-[#94201C] hover:from-[#5A0E0B] hover:to-[#7E1A16] rounded-xl shadow-md transition transform active:scale-95"
                     >
                       <Icon name="user-plus" className="w-4 h-4" />
                       <span>+ Add New User</span>
@@ -7304,10 +7375,15 @@
                               key={tItem.id}
                               onClick={() => {
                                 setCategoryManagerType(tItem.id);
+                                const validDests = Object.keys(ACCOUNTS).filter(id => id !== txForm.accountId);
+                                const nextDest = (txForm.toAccountId === txForm.accountId || !validDests.includes(txForm.toAccountId))
+                                  ? validDests[0]
+                                  : txForm.toAccountId;
                                 setTxForm({ 
                                   ...txForm, 
                                   type: tItem.id, 
-                                  category: (categories[tItem.id] && categories[tItem.id][0]) || 'General',
+                                  toAccountId: tItem.id === 'transfer' ? nextDest : txForm.toAccountId,
+                                  category: (categories[tItem.id] && categories[tItem.id][0]) || (tItem.id === 'transfer' ? 'Internal Account Rebalance' : 'General'),
                                   partner: txForm.partner
                                 });
                               }}
@@ -7424,7 +7500,18 @@
                         </label>
                         <select
                           value={txForm.accountId}
-                          onChange={(e) => setTxForm({ ...txForm, accountId: e.target.value })}
+                          onChange={(e) => {
+                            const newSource = e.target.value;
+                            const validDests = Object.keys(ACCOUNTS).filter(id => id !== newSource);
+                            const nextDest = (txForm.toAccountId === newSource || !validDests.includes(txForm.toAccountId))
+                              ? validDests[0]
+                              : txForm.toAccountId;
+                            setTxForm({
+                              ...txForm,
+                              accountId: newSource,
+                              toAccountId: txForm.type === 'transfer' ? nextDest : txForm.toAccountId
+                            });
+                          }}
                           className="w-full py-1.5 px-2.5 text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl"
                         >
                           {Object.values(ACCOUNTS).map((acc) => (
@@ -7606,13 +7693,28 @@
                     >
                       {t.cancel}
                     </button>
-                    <button
-                      type="submit"
-                      className="px-5 py-2 text-xs font-bold text-white bg-[#711612] hover:bg-[#58110e] rounded-xl shadow-md shadow-[#711612]/20 transition flex items-center gap-1.5"
-                    >
-                      <Icon name="check" className="w-4 h-4" />
-                      <span>{editingTx ? t.updateEntry : t.postToLedger}</span>
-                    </button>
+                    {(() => {
+                      const rate = txForm.useDefaultRate ? (editingTx?.exchangeRate || exchangeRate) : (Number(txForm.customRate) || exchangeRate);
+                      const reqIQD = txForm.currency === 'USD' ? (Number(txForm.amount) * rate) : Number(txForm.amount);
+                      const prevDeduction = (editingTx && editingTx.type === 'transfer' && editingTx.accountId === txForm.accountId) ? toIQD(editingTx) : 0;
+                      const avail = (accountBalances[txForm.accountId] || 0) + prevDeduction;
+                      const isInsufficient = txForm.type === 'transfer' && Number(txForm.amount) > 0 && reqIQD > avail;
+                      const isSameAccount = txForm.type === 'transfer' && (!txForm.toAccountId || txForm.accountId === txForm.toAccountId);
+                      const isBlocked = isInsufficient || isSameAccount;
+
+                      return (
+                        <button
+                          type="submit"
+                          disabled={isBlocked}
+                          className={`px-5 py-2 text-xs font-bold text-white bg-[#711612] hover:bg-[#58110e] rounded-xl shadow-md shadow-[#711612]/20 transition flex items-center gap-1.5 ${
+                            isBlocked ? 'opacity-50 cursor-not-allowed pointer-events-none' : ''
+                          }`}
+                        >
+                          <Icon name="check" className="w-4 h-4" />
+                          <span>{editingTx ? t.updateEntry : t.postToLedger}</span>
+                        </button>
+                      );
+                    })()}
                   </div>
                 </form>
               </div>
@@ -7730,7 +7832,18 @@
                       <label className="block text-xs font-bold text-slate-600 mb-1">{t.sourceAccount}</label>
                       <select
                         value={transferForm.fromAccountId}
-                        onChange={(e) => setTransferForm({ ...transferForm, fromAccountId: e.target.value })}
+                        onChange={(e) => {
+                          const newSource = e.target.value;
+                          const validDests = Object.keys(ACCOUNTS).filter(id => id !== newSource);
+                          const nextDest = (transferForm.toAccountId === newSource || !validDests.includes(transferForm.toAccountId))
+                            ? validDests[0]
+                            : transferForm.toAccountId;
+                          setTransferForm({
+                            ...transferForm,
+                            fromAccountId: newSource,
+                            toAccountId: nextDest
+                          });
+                        }}
                         className="w-full p-2 text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl"
                       >
                         {Object.values(ACCOUNTS).map(acc => (
@@ -7824,12 +7937,26 @@
                     >
                       {t.cancel}
                     </button>
-                    <button
-                      type="submit"
-                      className="flex-1 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-md transition"
-                    >
-                      {t.executeTransfer}
-                    </button>
+                    {(() => {
+                      const rate = transferForm.useDefaultRate ? exchangeRate : (Number(transferForm.customRate) || exchangeRate);
+                      const reqIQD = transferForm.currency === 'USD' ? (Number(transferForm.amount) * rate) : Number(transferForm.amount);
+                      const avail = accountBalances[transferForm.fromAccountId] || 0;
+                      const isInsufficient = Number(transferForm.amount) > 0 && reqIQD > avail;
+                      const isSameAccount = !transferForm.toAccountId || transferForm.fromAccountId === transferForm.toAccountId;
+                      const isBlocked = isInsufficient || isSameAccount;
+
+                      return (
+                        <button
+                          type="submit"
+                          disabled={isBlocked}
+                          className={`flex-1 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-md transition ${
+                            isBlocked ? 'opacity-50 cursor-not-allowed pointer-events-none' : ''
+                          }`}
+                        >
+                          {t.executeTransfer}
+                        </button>
+                      );
+                    })()}
                   </div>
                 </form>
               </div>
@@ -7975,7 +8102,7 @@
           </nav>
 
           {/* Footer */}
-          <footer className="mt-12 sm:mt-16 border-t border-slate-200 py-6 text-center text-xs text-slate-400">
+          <footer className="mt-12 sm:mt-16 border-t border-slate-200 pt-6 pb-24 sm:pb-6 text-center text-xs text-slate-400">
             <p>{t.footerText}</p>
           </footer>
         </div>

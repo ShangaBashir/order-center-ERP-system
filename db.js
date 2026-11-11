@@ -254,6 +254,9 @@ module.exports = {
   },
 
   createTransaction: (tx, createdBy) => {
+    if (tx.type === 'transfer' && (!tx.toAccountId || tx.accountId === tx.toAccountId)) {
+      throw new Error('Source and destination accounts must be different.');
+    }
     // Generate guaranteed unique collision-proof ID if not provided or clashing (Fixes E-C2)
     let id = tx.id;
     if (!id || id.length < 10 || db.prepare('SELECT id FROM transactions WHERE id = ?').get(id)) {
@@ -314,6 +317,9 @@ module.exports = {
   },
 
   updateTransaction: (id, tx) => {
+    if (tx.type === 'transfer' && (!tx.toAccountId || tx.accountId === tx.toAccountId)) {
+      throw new Error('Source and destination accounts must be different.');
+    }
     const rate = Number(tx.exchangeRate) || 1500;
     const currency = tx.currency || 'IQD';
     const amountIQD = tx.amountIQD !== undefined ? Number(tx.amountIQD) : (currency === 'USD' ? (Number(tx.amount) * rate) : Number(tx.amount));
