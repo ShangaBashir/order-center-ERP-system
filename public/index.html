@@ -391,7 +391,7 @@
     const API_BASE = (() => {
       if (typeof window === 'undefined') return '';
       if (window.location.port === '3000') return '';
-      if (window.location.protocol === 'file:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+      if (window.location.protocol === 'file:') {
         return 'http://localhost:3000';
       }
       return '';
@@ -470,7 +470,7 @@
       async getTransactions() {
         if (!isNodeBackend) return JSON.parse(localStorage.getItem('ordercenter_erp_v1_txs') || '[]');
         const res = await fetch('/api/transactions', { headers: this.headers() });
-        const data = await res.json();
+        const data = await this.safeJson(res, 'Failed to load transactions');
         return data.transactions || [];
       },
 
@@ -486,8 +486,7 @@
           headers: this.headers(),
           body: JSON.stringify(tx)
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to create transaction');
+        const data = await this.safeJson(res, 'Failed to create transaction');
         return data.transaction;
       },
 
@@ -503,8 +502,7 @@
           headers: this.headers(),
           body: JSON.stringify(tx)
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to update transaction');
+        const data = await this.safeJson(res, 'Failed to update transaction');
         return data.transaction;
       },
 
@@ -514,23 +512,25 @@
           localStorage.setItem('ordercenter_erp_v1_txs', JSON.stringify(txs.filter(t => t.id !== id)));
           return true;
         }
-        await fetch(`/api/transactions/${id}`, { method: 'DELETE', headers: this.headers() });
+        const res = await fetch(`/api/transactions/${id}`, { method: 'DELETE', headers: this.headers() });
+        await this.safeJson(res, 'Failed to delete transaction');
         return true;
       },
 
-      async clearAllTransactions() {
+      async clearAllTransactions(password) {
         if (!isNodeBackend) {
           localStorage.setItem('ordercenter_erp_v1_txs', JSON.stringify([]));
           return true;
         }
-        await fetch('/api/transactions/clear-all', { method: 'POST', headers: this.headers() });
+        const res = await fetch('/api/transactions/clear-all', { method: 'POST', headers: this.headers(), body: JSON.stringify({ confirm: 'DELETE ALL', password }) });
+        await this.safeJson(res, 'Failed to clear transactions');
         return true;
       },
 
       async getBalances() {
         if (!isNodeBackend) return JSON.parse(localStorage.getItem('ordercenter_opening_balances') || '{"fib":0,"cihan":0,"qi":0,"hyperpost":0,"cash":0}');
         const res = await fetch('/api/balances', { headers: this.headers() });
-        const data = await res.json();
+        const data = await this.safeJson(res, 'Failed to load balances');
         return data.balances;
       },
 
@@ -544,7 +544,7 @@
           headers: this.headers(),
           body: JSON.stringify(balances)
         });
-        const data = await res.json();
+        const data = await this.safeJson(res, 'Failed to save opening balances');
         return data.balances;
       },
 
@@ -563,19 +563,19 @@
 
       async setExchangeRate(rate) {
         const num = Number(rate) || 1500;
-        localStorage.setItem('ordercenter_usd_rate', num.toString());
-        if (!isNodeBackend) return num;
-        try {
-          const res = await fetch('/api/settings/exchange-rate', {
-            method: 'PUT',
-            headers: this.headers(),
-            body: JSON.stringify({ exchangeRate: num })
-          });
-          const data = await res.json();
-          return Number(data.exchangeRate) || num;
-        } catch (e) {
+        if (!isNodeBackend) {
+          localStorage.setItem('ordercenter_usd_rate', num.toString());
           return num;
         }
+        const res = await fetch('/api/settings/exchange-rate', {
+          method: 'PUT',
+          headers: this.headers(),
+          body: JSON.stringify({ exchangeRate: num })
+        });
+        const data = await this.safeJson(res, 'Failed to save exchange rate');
+        const saved = Number(data.exchangeRate) || num;
+        localStorage.setItem('ordercenter_usd_rate', saved.toString());
+        return saved;
       },
 
       async getLoans() {
@@ -595,15 +595,15 @@
           const loans = JSON.parse(localStorage.getItem('ordercenter_loans_v1') || '[]');
           const newLoan = { ...loan, id: loan.id || 'LN_' + Date.now() };
           localStorage.setItem('ordercenter_loans_v1', JSON.stringify([newLoan, ...loans]));
-          return newLoan;
+          return { loan: newLoan, transaction: null };
         }
         const res = await fetch('/api/loans', {
           method: 'POST',
           headers: this.headers(),
           body: JSON.stringify(loan)
         });
-        const data = await res.json();
-        return data.loan;
+        const data = await this.safeJson(res, 'Failed to create loan');
+        return data;
       },
 
       async updateLoan(id, updates) {
@@ -611,15 +611,15 @@
           const loans = JSON.parse(localStorage.getItem('ordercenter_loans_v1') || '[]');
           const updated = loans.map(l => l.id === id ? { ...l, ...updates } : l);
           localStorage.setItem('ordercenter_loans_v1', JSON.stringify(updated));
-          return updates;
+          return { loan: updates, transaction: null };
         }
         const res = await fetch(`/api/loans/${id}`, {
           method: 'PUT',
           headers: this.headers(),
           body: JSON.stringify(updates)
         });
-        const data = await res.json();
-        return data.loan;
+        const data = await this.safeJson(res, 'Failed to update loan');
+        return data;
       },
 
       async deleteLoan(id) {
@@ -628,17 +628,18 @@
           localStorage.setItem('ordercenter_loans_v1', JSON.stringify(loans.filter(l => l.id !== id)));
           return true;
         }
-        await fetch(`/api/loans/${id}`, { method: 'DELETE', headers: this.headers() });
-        return true;
+        const res = await fetch(`/api/loans/${id}`, { method: 'DELETE', headers: this.headers() });
+        return await this.safeJson(res, 'Failed to delete loan');
       },
 
-      async clearAllLoans() {
+      async clearAllLoans(password) {
         if (!isNodeBackend) {
           localStorage.setItem('ordercenter_loans_v1', JSON.stringify([]));
           localStorage.setItem('ordercenter_loan_repayments_v1', JSON.stringify([]));
           return true;
         }
-        await fetch('/api/loans/clear-all', { method: 'POST', headers: this.headers() });
+        const res = await fetch('/api/loans/clear-all', { method: 'POST', headers: this.headers(), body: JSON.stringify({ confirm: 'DELETE ALL', password }) });
+        await this.safeJson(res, 'Failed to clear loans');
         return true;
       },
 
@@ -659,15 +660,15 @@
           const repayments = JSON.parse(localStorage.getItem('ordercenter_loan_repayments_v1') || '[]');
           const newRep = { ...repayment, id: repayment.id || 'REP_' + Date.now() };
           localStorage.setItem('ordercenter_loan_repayments_v1', JSON.stringify([newRep, ...repayments]));
-          return newRep;
+          return { repayment: newRep, transaction: null, loan: null };
         }
         const res = await fetch('/api/loan-repayments', {
           method: 'POST',
           headers: this.headers(),
           body: JSON.stringify(repayment)
         });
-        const data = await res.json();
-        return data.repayment;
+        const data = await this.safeJson(res, 'Failed to record repayment');
+        return data;
       },
 
       async deleteLoanRepayment(id) {
@@ -676,8 +677,8 @@
           localStorage.setItem('ordercenter_loan_repayments_v1', JSON.stringify(repayments.filter(r => r.id !== id)));
           return true;
         }
-        await fetch(`/api/loan-repayments/${id}`, { method: 'DELETE', headers: this.headers() });
-        return true;
+        const res = await fetch(`/api/loan-repayments/${id}`, { method: 'DELETE', headers: this.headers() });
+        return await this.safeJson(res, 'Failed to delete repayment');
       },
 
       async getUsers() {
@@ -701,8 +702,7 @@
           headers: this.headers(),
           body: JSON.stringify(userData)
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to create user');
+        const data = await this.safeJson(res, 'Failed to create user');
         return data.user;
       },
 
@@ -713,11 +713,12 @@
           localStorage.setItem('ordercenter_users', JSON.stringify(updated));
           return true;
         }
-        await fetch(`/api/users/${id}/status`, {
+        const res = await fetch(`/api/users/${id}/status`, {
           method: 'PATCH',
           headers: this.headers(),
           body: JSON.stringify({ active })
         });
+        await this.safeJson(res, 'Failed to update user status');
         return true;
       },
 
@@ -728,10 +729,7 @@
           headers: this.headers(),
           body: JSON.stringify({ newPassword })
         });
-        if (!res.ok) {
-          const d = await res.json();
-          throw new Error(d.error || 'Failed to reset password');
-        }
+        await this.safeJson(res, 'Failed to reset password');
         return true;
       },
 
@@ -741,17 +739,13 @@
           localStorage.setItem('ordercenter_users', JSON.stringify(users.filter(u => u.id !== id)));
           return true;
         }
-        await fetch(`/api/users/${id}`, { method: 'DELETE', headers: this.headers() });
+        const res = await fetch(`/api/users/${id}`, { method: 'DELETE', headers: this.headers() });
+        await this.safeJson(res, 'Failed to delete user');
         return true;
       },
 
       async getBackup() {
-        try {
-          const res = await fetch(`${API_BASE}/api/backup`, { headers: this.headers() });
-          const data = await this.safeJson(res, 'Failed to fetch backup from server');
-          return data.backup || data;
-        } catch (err) {
-          console.warn('[Backup] Backend fetch note, creating client snapshot:', err.message);
+        if (!isNodeBackend) {
           return {
             version: '2.5.0',
             system: 'Order Center ERP',
@@ -765,6 +759,24 @@
             exchangeRate: Number(localStorage.getItem('ordercenter_usd_rate')) || 1500
           };
         }
+        // Server mode: a failed server backup is an error. Never fall back to browser data.
+        const res = await fetch(`${API_BASE}/api/backup`, { headers: this.headers() });
+        const data = await this.safeJson(res, 'Failed to fetch backup from server');
+        if (!data || !data.backup || typeof data.backup !== 'object') {
+          throw new Error('Server returned an empty backup.');
+        }
+        return data.backup;
+      },
+
+      async verifyPassword(password) {
+        if (!isNodeBackend) return true;
+        const res = await fetch('/api/auth/verify-password', {
+          method: 'POST',
+          headers: this.headers(),
+          body: JSON.stringify({ password })
+        });
+        await this.safeJson(res, 'Password check failed');
+        return true;
       },
 
       async restoreBackup(backupData) {
@@ -775,7 +787,17 @@
           payload = payload.data;
         }
 
-        // Always update browser localStorage cache for instant resilience
+        if (isNodeBackend) {
+          // Any server or network failure is a failed restore (throws).
+          const res = await fetch(`${API_BASE}/api/restore`, {
+            method: 'POST',
+            headers: this.headers(),
+            body: JSON.stringify(payload)
+          });
+          await this.safeJson(res, 'Failed to restore database');
+        }
+
+        // Write the browser cache only after the server confirmed the restore.
         if (payload.transactions) localStorage.setItem('ordercenter_erp_v1_txs', JSON.stringify(payload.transactions));
         if (payload.openingBalances) localStorage.setItem('ordercenter_opening_balances', JSON.stringify(payload.openingBalances));
         if (payload.loans) localStorage.setItem('ordercenter_loans_v1', JSON.stringify(payload.loans));
@@ -783,20 +805,6 @@
         if (payload.users) localStorage.setItem('ordercenter_users', JSON.stringify(payload.users));
         if (payload.categories) localStorage.setItem('ordercenter_categories_v1', JSON.stringify(payload.categories));
         if (payload.exchangeRate) localStorage.setItem('ordercenter_usd_rate', payload.exchangeRate.toString());
-
-        try {
-          const res = await fetch(`${API_BASE}/api/restore`, {
-            method: 'POST',
-            headers: this.headers(),
-            body: JSON.stringify(payload)
-          });
-          await this.safeJson(res, 'Failed to restore database');
-        } catch (netErr) {
-          console.warn('[Restore] Server sync note:', netErr.message);
-          if (netErr.message && !netErr.message.includes('fetch')) {
-            throw netErr;
-          }
-        }
         return true;
       }
     };
@@ -1161,17 +1169,17 @@
         }
 
         const newActive = !target.active;
-        const updated = users.map(u => u.id === userId ? { ...u, active: newActive } : u);
-        setUsers(updated);
-        localStorage.setItem('ordercenter_users', JSON.stringify(updated));
-
         if (typeof api !== 'undefined' && api.toggleUserStatus) {
           try {
             await api.toggleUserStatus(userId, newActive);
           } catch (err) {
-            console.warn('[API] Could not toggle user status on server:', err);
+            triggerToast(`Error: ${err.message}`);
+            return;
           }
         }
+        const updated = users.map(u => u.id === userId ? { ...u, active: newActive } : u);
+        setUsers(updated);
+        localStorage.setItem('ordercenter_users', JSON.stringify(updated));
 
         triggerToast(`User ${target.name} is now ${newActive ? 'Active' : 'Suspended'}.`);
       };
@@ -1190,17 +1198,18 @@
           confirmLabel: 'Yes, Delete User',
           confirmColor: 'bg-rose-600 hover:bg-rose-700',
           onConfirm: async () => {
-            const updated = users.filter(u => u.id !== userId);
-            setUsers(updated);
-            localStorage.setItem('ordercenter_users', JSON.stringify(updated));
-
             if (typeof api !== 'undefined' && api.deleteUser) {
               try {
                 await api.deleteUser(userId);
               } catch (err) {
-                console.warn('[API] Could not delete user on server:', err);
+                triggerToast(`Error: ${err.message}`);
+                setConfirmDialog(null);
+                return;
               }
             }
+            const updated = users.filter(u => u.id !== userId);
+            setUsers(updated);
+            localStorage.setItem('ordercenter_users', JSON.stringify(updated));
 
             triggerToast(`User ${target.name} removed.`);
             setConfirmDialog(null);
@@ -1989,6 +1998,14 @@
         setIsLoanModalOpen(true);
       };
 
+      // When editing a given loan, its own withdrawal from the same account is added back
+      // before checking whether the account has enough money.
+      const getEditingLoanAddBack = (accountId) => {
+        if (!editingLoan || editingLoan.direction !== 'given' || editingLoan.accountId !== accountId) return 0;
+        const ltx = transactions.find(t => t.id === editingLoan.txId);
+        return ltx ? toIQD(ltx) : 0;
+      };
+
       const openRepayModal = (loan, defaultAmt = null) => {
         if (!isAdmin) return;
         setRepayingLoan(loan);
@@ -2227,7 +2244,7 @@
               dateMatch = txDate.toDateString() === now.toDateString();
             } else if (dateFilter.startsWith('month-')) {
               const targetMonth = parseInt(dateFilter.split('-')[1], 10);
-              dateMatch = txDate.getMonth() === targetMonth;
+              dateMatch = txDate.getMonth() === targetMonth && txDate.getFullYear() === now.getFullYear();
             } else if (dateFilter === 'week') {
               const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
               dateMatch = txDate >= weekAgo;
@@ -2568,8 +2585,9 @@
         const lockedRate = loanForm.currency === 'USD'
           ? (loanForm.useDefaultRate ? (editingLoan?.exchangeRate || exchangeRate) : (Number(loanForm.customRate) || exchangeRate))
           : (editingLoan?.exchangeRate || exchangeRate);
-        const reqIQD = loanForm.currency === 'USD' ? amt * lockedRate : amt;
-        const availableBalance = accountBalances[loanForm.accountId] || 0;
+        const reqIQD = loanForm.currency === 'USD' ? Math.round(amt * lockedRate) : Math.round(amt);
+        // When editing a given loan on the same account, its own withdrawal is added back first
+        const availableBalance = (accountBalances[loanForm.accountId] || 0) + getEditingLoanAddBack(loanForm.accountId);
         if (loanForm.direction === 'given' && reqIQD > availableBalance) {
           triggerToast(
             lang === 'ku'
@@ -2595,49 +2613,28 @@
         isSubmittingRef.current = true;
         try {
           if (editingLoan) {
-            const diff = amt - editingLoan.amount;
-            const newRemaining = Math.max(0, editingLoan.remainingAmount + diff);
-
-            const updatedLoan = {
-              ...editingLoan,
+            const updates = {
               direction: loanForm.direction,
               partner: loanForm.partner,
               personName: person,
               amount: amt,
               currency: loanForm.currency,
+              exchangeRate: lockedRate,
               accountId: loanForm.accountId,
-              remainingAmount: newRemaining,
-              status: newRemaining === 0 ? 'paid' : 'active',
               date: loanForm.date,
               notes: loanForm.notes.trim() || defaultMemo
             };
-
-            setLoans(prev => prev.map(l => (l.id === editingLoan.id ? updatedLoan : l)));
-            if (typeof api !== 'undefined' && api.updateLoan) {
-              try { await api.updateLoan(editingLoan.id, updatedLoan); } catch (e) {}
+            let result;
+            try {
+              result = await api.updateLoan(editingLoan.id, updates);
+            } catch (err) {
+              triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
+              return;
             }
-
-            if (editingLoan.txId) {
-              setTransactions(prev => prev.map(tx => {
-                if (tx.id === editingLoan.txId) {
-                  const updatedTx = {
-                    ...tx,
-                    type: txType,
-                    amount: amt,
-                    currency: loanForm.currency,
-                    accountId: loanForm.accountId,
-                    partner: loanForm.partner,
-                    category: txCategory,
-                    notes: loanForm.notes.trim() || defaultMemo,
-                    date: loanForm.date
-                  };
-                  if (typeof api !== 'undefined' && api.updateTransaction) {
-                    api.updateTransaction(tx.id, updatedTx).catch(() => {});
-                  }
-                  return updatedTx;
-                }
-                return tx;
-              }));
+            const savedLoan = (result && result.loan) ? result.loan : { ...editingLoan, ...updates };
+            setLoans(prev => prev.map(l => (l.id === editingLoan.id ? savedLoan : l)));
+            if (result && result.transaction) {
+              setTransactions(prev => prev.map(tx => (tx.id === result.transaction.id ? result.transaction : tx)));
             }
 
             setEditingLoan(null);
@@ -2646,27 +2643,7 @@
             return;
           }
 
-          const loanId = generateId('LN');
-          const invoiceNum = generateNextInvoiceNumber(transactions);
-
-          const newTx = {
-            id: generateId('TX'),
-            refNumber: invoiceNum,
-            type: txType,
-            amount: amt,
-            currency: loanForm.currency,
-            exchangeRate: lockedRate,
-            amountIQD: loanForm.currency === 'USD' ? amt * lockedRate : amt,
-            accountId: loanForm.accountId,
-            toAccountId: null,
-            partner: loanForm.partner,
-            category: txCategory,
-            notes: loanForm.notes.trim() || defaultMemo,
-            date: loanForm.date
-          };
-
           const newLoan = {
-            id: loanId,
             direction: loanForm.direction,
             partner: loanForm.partner,
             personName: person,
@@ -2674,24 +2651,26 @@
             currency: loanForm.currency,
             exchangeRate: lockedRate,
             accountId: loanForm.accountId,
-            remainingAmount: amt,
-            status: 'active',
             date: loanForm.date,
             notes: loanForm.notes.trim() || defaultMemo,
-            txId: newTx.id,
-            allowAdditional: true
+            refNumber: generateNextInvoiceNumber(transactions),
+            allowAdditional: true,
+            withTransaction: true
           };
 
-          setLoans(prev => [newLoan, ...prev]);
-          setTransactions(prev => [newTx, ...prev]);
-          if (typeof api !== 'undefined') {
-            // Await sequentially to eliminate race conditions
-            if (api.createLoan) await api.createLoan(newLoan).catch(err => console.warn('[API] createLoan error:', err));
-            if (api.createTransaction) await api.createTransaction(newTx).catch(err => console.warn('[API] createTransaction error:', err));
+          // The server creates the loan and its ledger transaction together, or neither.
+          let created;
+          try {
+            created = await api.createLoan(newLoan);
+          } catch (err) {
+            triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
+            return;
           }
+          if (created && created.loan) setLoans(prev => [created.loan, ...prev]);
+          if (created && created.transaction) setTransactions(prev => [created.transaction, ...prev]);
           setIsLoanModalOpen(false);
 
-          const accName = ACCOUNTS[loanForm.accountId]?.shortNameKu || ACCOUNTS[loanForm.accountId]?.shortName || loanForm.accountId;
+          const accName = (lang === 'ku' ? ACCOUNTS[loanForm.accountId]?.shortNameKu : ACCOUNTS[loanForm.accountId]?.shortName) || ACCOUNTS[loanForm.accountId]?.shortName || loanForm.accountId;
           const partyLabel = isPartnerDirect ? getPartnerName(person) : person;
           triggerToast(lang === 'ku' 
             ? (isBorrowed 
@@ -2714,7 +2693,7 @@
           triggerToast(lang === 'ku' ? 'تکایە بڕی دانەوە دیاریبکە' : 'Please enter a valid repayment amount greater than 0.');
           return;
         }
-        if (repayAmt > repayingLoan.remainingAmount) {
+        if (repayAmt - Number(repayingLoan.remainingAmount) > 0.005) {
           triggerToast(lang === 'ku' ? 'بڕی دانەوە ناتوانێت لە بڕی قەرز زیاتر بێت' : 'Repayment cannot exceed remaining loan balance.');
           return;
         }
@@ -2724,7 +2703,9 @@
           const invoiceNum = generateNextInvoiceNumber(transactions);
           const isBorrowed = repayingLoan.direction === 'borrowed';
           const lockedRate = repayingLoan.exchangeRate || exchangeRate;
-          const newRemaining = Math.max(0, repayingLoan.remainingAmount - repayAmt);
+          const roundAmt = (v) => repayingLoan.currency === 'USD' ? Math.round(Number(v) * 100) / 100 : Math.round(Number(v));
+          let newRemaining = roundAmt(Number(repayingLoan.remainingAmount) - roundAmt(repayAmt));
+          if (!(newRemaining >= 0.005)) newRemaining = 0;
           const isFullPayoff = newRemaining === 0;
 
           const txType = isBorrowed ? 'expense' : 'income';
@@ -2737,62 +2718,32 @@
                 ? (lang === 'ku' ? `وەرگرتنەوەی تەواوەتی قەرزی دراو بە (${repayingLoan.personName}) بۆ ${ACCOUNTS[repayForm.accountId]?.shortNameKu || repayForm.accountId}` : `Full collection of loan given to ${repayingLoan.personName} into ${ACCOUNTS[repayForm.accountId]?.shortName || repayForm.accountId}`)
                 : (lang === 'ku' ? `وەرگرتنەوەی بەشەکی (${repayAmt.toLocaleString()}) لە قەرزی (${repayingLoan.personName}) - ماوە: ${newRemaining.toLocaleString()}` : `Partial loan collection from ${repayingLoan.personName} (${repayAmt.toLocaleString()}) • Remaining: ${newRemaining.toLocaleString()}`));
 
-          const newTx = {
-            id: generateId('TX'),
-            refNumber: invoiceNum,
-            type: txType,
-            amount: repayAmt,
-            currency: repayingLoan.currency,
-            exchangeRate: lockedRate,
-            amountIQD: repayingLoan.currency === 'USD' ? repayAmt * lockedRate : repayAmt,
-            accountId: repayForm.accountId,
-            toAccountId: null,
-            partner: repayingLoan.partner,
-            category: txCategory,
-            notes: repayForm.notes.trim() || defaultMemo,
-            date: repayForm.date
-          };
-
-          const newRepayment = {
-            id: generateId('REP'),
-            loanId: repayingLoan.id,
-            personName: repayingLoan.personName,
-            partner: repayingLoan.partner,
-            amount: repayAmt,
-            currency: repayingLoan.currency,
-            exchangeRate: lockedRate,
-            amountIQD: repayingLoan.currency === 'USD' ? repayAmt * lockedRate : repayAmt,
-            accountId: repayForm.accountId,
-            date: repayForm.date,
-            notes: repayForm.notes.trim() || defaultMemo,
-            txId: newTx.id,
-            createdAt: new Date().toISOString()
-          };
-
-          const newStatus = isFullPayoff ? 'paid' : 'active';
-          setLoans(prev => prev.map(l => {
-            if (l.id === repayingLoan.id) {
-              return {
-                ...l,
-                remainingAmount: newRemaining,
-                status: newStatus
-              };
-            }
-            return l;
-          }));
-
-          setTransactions(prev => [newTx, ...prev]);
-          setLoanRepayments(prev => [newRepayment, ...prev]);
-
-          if (typeof api !== 'undefined') {
-            if (api.updateLoan) await api.updateLoan(repayingLoan.id, { remainingAmount: newRemaining, status: newStatus }).catch(() => {});
-            if (api.createLoanRepayment) await api.createLoanRepayment(newRepayment).catch(() => {});
-            if (api.createTransaction) await api.createTransaction(newTx).catch(() => {});
+          // One server call: validates against the stored remaining amount, writes the repayment,
+          // its transaction and the new remaining amount together. The screen uses the server's result.
+          let result;
+          try {
+            result = await api.createLoanRepayment({
+              loanId: repayingLoan.id,
+              amount: roundAmt(repayAmt),
+              accountId: repayForm.accountId,
+              date: repayForm.date,
+              notes: repayForm.notes.trim() || defaultMemo,
+              refNumber: invoiceNum
+            });
+          } catch (err) {
+            triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
+            return;
           }
+          if (result && result.loan) {
+            setLoans(prev => prev.map(l => (l.id === result.loan.id ? result.loan : l)));
+            newRemaining = Number(result.loan.remainingAmount) || 0;
+          }
+          if (result && result.transaction) setTransactions(prev => [result.transaction, ...prev]);
+          if (result && result.repayment) setLoanRepayments(prev => [result.repayment, ...prev]);
           setRepayingLoan(null);
 
-          const accName = ACCOUNTS[repayForm.accountId]?.shortNameKu || ACCOUNTS[repayForm.accountId]?.shortName || repayForm.accountId;
-          if (isFullPayoff) {
+          const accName = (lang === 'ku' ? ACCOUNTS[repayForm.accountId]?.shortNameKu : ACCOUNTS[repayForm.accountId]?.shortName) || ACCOUNTS[repayForm.accountId]?.shortName || repayForm.accountId;
+          if (newRemaining === 0) {
             triggerToast(lang === 'ku'
               ? `🎉 قەرزەکە بە تەواوی دانراوە (${formatIQD(toIQD({ ...repayingLoan, amount: repayAmt }))}) لە ${accName}`
               : `🎉 Loan fully settled! Payment of ${formatIQD(toIQD({ ...repayingLoan, amount: repayAmt }))} completed in ${accName}.`);
@@ -2816,10 +2767,18 @@
           confirmLabel: t.deleteConfirm,
           confirmColor: 'bg-rose-600 hover:bg-rose-700',
           onConfirm: async () => {
-            setLoans(prev => prev.filter(l => l.id !== loanId));
-            if (typeof api !== 'undefined' && api.deleteLoan) {
-              try { await api.deleteLoan(loanId); } catch (e) {}
+            let result;
+            try {
+              result = await api.deleteLoan(loanId);
+            } catch (err) {
+              triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
+              setConfirmDialog(null);
+              return;
             }
+            const removedTx = (result && result.removedTxIds) || [];
+            setLoans(prev => prev.filter(l => l.id !== loanId));
+            setLoanRepayments(prev => prev.filter(r => r.loanId !== loanId));
+            setTransactions(prev => prev.filter(t => !removedTx.includes(t.id)));
             triggerToast(lang === 'ku' ? 'تۆماری قەرزەکە سڕایەوە' : 'Loan record removed.');
             setConfirmDialog(null);
           }
@@ -2834,11 +2793,45 @@
           confirmLabel: t.deleteConfirm,
           confirmColor: 'bg-rose-600 hover:bg-rose-700',
           onConfirm: async () => {
-            setTransactions((prev) => prev.filter((t) => t.id !== id));
-            if (typeof api !== 'undefined' && api.deleteTransaction) {
-              try { await api.deleteTransaction(id); } catch (e) {}
+            try {
+              await api.deleteTransaction(id);
+            } catch (err) {
+              triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
+              setConfirmDialog(null);
+              return;
             }
+            setTransactions((prev) => prev.filter((t) => t.id !== id));
             triggerToast(lang === 'ku' ? 'تۆمارەکە سڕایەوە' : 'Transaction removed.');
+            setConfirmDialog(null);
+          }
+        });
+      };
+
+      const handleDeleteRepayment = (rep) => {
+        if (!isAdmin || !rep) return;
+        setConfirmDialog({
+          title: lang === 'ku' ? 'سڕینەوەی پارەدانەوە' : 'Delete Repayment',
+          message: lang === 'ku'
+            ? 'ئەم پارەدانەوەیە و جووڵە داراییەکەی دەسڕێتەوە و بڕەکە دەگەڕێتەوە سەر قەرزەکە.'
+            : 'This repayment and its ledger entry will be removed, and the amount is added back to the loan.',
+          confirmLabel: t.deleteConfirm,
+          confirmColor: 'bg-rose-600 hover:bg-rose-700',
+          onConfirm: async () => {
+            let result;
+            try {
+              result = await api.deleteLoanRepayment(rep.id);
+            } catch (err) {
+              triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
+              setConfirmDialog(null);
+              return;
+            }
+            setLoanRepayments(prev => prev.filter(r => r.id !== rep.id));
+            if (result && result.removedTxId) setTransactions(prev => prev.filter(tx => tx.id !== result.removedTxId));
+            if (result && result.loan) {
+              setLoans(prev => prev.map(l => (l.id === result.loan.id ? result.loan : l)));
+              setViewingLoan(v => (v && v.id === result.loan.id ? result.loan : v));
+            }
+            triggerToast(lang === 'ku' ? 'پارەدانەوەکە سڕایەوە' : 'Repayment removed.');
             setConfirmDialog(null);
           }
         });
@@ -2863,19 +2856,28 @@
           confirmLabel: lang === 'ku' ? 'سفرکردنەوەی گشتی' : 'Reset Everything to 0',
           confirmColor: 'bg-red-700 hover:bg-red-800',
           onConfirm: async () => {
+            const zeros = { fib: 0, cihan: 0, qi: 0, hyperpost: 0, cash: 0 };
+            const resetPassword = window.prompt(lang === 'ku' ? 'تێپەڕەوشەکەت بنووسە' : 'Enter your password to confirm the full reset:');
+            if (!resetPassword) { setConfirmDialog(null); return; }
+            try {
+              await api.verifyPassword(resetPassword);
+              await api.clearAllTransactions(resetPassword);
+              await api.clearAllLoans(resetPassword);
+              await api.setBalances(zeros);
+            } catch (err) {
+              triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
+              setConfirmDialog(null);
+              if (typeof loadServerData === 'function') loadServerData();
+              return;
+            }
             setTransactions([]);
             setLoans([]);
-            const zeros = { fib: 0, cihan: 0, qi: 0, hyperpost: 0, cash: 0 };
+            setLoanRepayments([]);
             setOpeningBalances(zeros);
             setOpeningForm(zeros);
             localStorage.setItem('ordercenter_erp_v1_txs', JSON.stringify([]));
             localStorage.setItem('ordercenter_loans_v1', JSON.stringify([]));
             localStorage.setItem('ordercenter_opening_balances', JSON.stringify(zeros));
-            if (typeof api !== 'undefined') {
-              if (api.clearAllTransactions) await api.clearAllTransactions().catch(() => {});
-              if (api.clearAllLoans) await api.clearAllLoans().catch(() => {});
-              if (api.setBalances) await api.setBalances(zeros).catch(() => {});
-            }
             triggerToast(lang === 'ku' ? 'سیستەمەکە بە تەواوی سفر کرایەوە' : 'System reset to zero.');
             setConfirmDialog(null);
           }
@@ -2894,19 +2896,17 @@
         };
         const newRate = Math.max(1, Number(exchangeRateForm) || 1500);
 
+        try {
+          await api.setBalances(updatedBalances);
+          await api.setExchangeRate(newRate);
+        } catch (err) {
+          triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
+          return;
+        }
         setOpeningBalances(updatedBalances);
         setExchangeRate(newRate);
         localStorage.setItem('ordercenter_opening_balances', JSON.stringify(updatedBalances));
         localStorage.setItem('ordercenter_usd_rate', newRate.toString());
-
-        if (typeof api !== 'undefined') {
-          if (api.setBalances) {
-            try { await api.setBalances(updatedBalances); } catch (err) { console.warn('Could not sync balances to server:', err); }
-          }
-          if (api.setExchangeRate) {
-            try { await api.setExchangeRate(newRate); } catch (err) { console.warn('Could not sync exchange rate to server:', err); }
-          }
-        }
 
         triggerToast(lang === 'ku' ? 'ڕێکخستنەکان و نرخی دۆلار پاشەکەوت کران (داتای پێشتر نەگۆڕاوە)' : 'Settings & USD Rate saved! Previous data remains locked.');
       };
@@ -2951,28 +2951,8 @@
         try {
           setIsBackingUp(true);
           triggerToast('Creating full system backup...');
-          let backup = null;
-          if (typeof api !== 'undefined' && api.getBackup) {
-            try {
-              backup = await api.getBackup();
-            } catch (e) {
-              console.warn('[API] Server backup fetch error, creating client snapshot:', e);
-            }
-          }
-          if (!backup) {
-            backup = {
-              version: '2.5.0',
-              system: 'Order Center ERP',
-              exportedAt: new Date().toISOString(),
-              transactions,
-              openingBalances,
-              loans,
-              loanRepayments: typeof loanRepayments !== 'undefined' ? loanRepayments : [],
-              users,
-              categories,
-              exchangeRate
-            };
-          }
+          // Server failure = no download. Never fall back to browser data.
+          const backup = await api.getBackup();
 
           // Ensure categories and exchangeRate are attached
           backup.categories = categories;
@@ -2997,7 +2977,7 @@
         } catch (err) {
           setIsBackingUp(false);
           console.error(err);
-          triggerToast('Failed to create backup: ' + err.message);
+          triggerToast('Backup FAILED, nothing was downloaded: ' + err.message);
         }
       };
 
@@ -3276,7 +3256,7 @@
 
           {/* Toast Notification */}
           {toastMessage && (
-            <div className={`fixed bottom-6 ${isRtl ? 'left-6' : 'right-6'} z-50 flex items-center gap-3 px-4 py-3 rounded-2xl bg-zinc-900 text-white shadow-2xl border border-zinc-700 animate-bounce`}>
+            <div className={`fixed bottom-6 ${isRtl ? 'left-6' : 'right-6'} z-[70] flex items-center gap-3 px-4 py-3 rounded-2xl bg-zinc-900 text-white shadow-2xl border border-zinc-700 animate-bounce`}>
               <Icon name="check" className="w-4 h-4 text-emerald-400" />
               <span className="text-sm font-semibold">{toastMessage}</span>
             </div>
@@ -3284,7 +3264,7 @@
 
           {/* Confirm Dialog */}
           {confirmDialog && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+            <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
               <div className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 p-6 shadow-2xl space-y-4">
                 <div className="flex items-center gap-3">
                   <div className="p-2.5 rounded-xl bg-amber-100 text-amber-700">
@@ -3374,61 +3354,38 @@
 
                     <form onSubmit={async (e) => {
                       e.preventDefault();
-                      const entered = (deleteAllPassword || '').trim();
-                      let isPasswordValid = false;
-
-                      // 1. Direct check against known admin passwords or userPasswords state
-                      const expectedPwd = (currentUser?.username && userPasswords[currentUser.username]) || 'admin123';
-                      if (
-                        entered === expectedPwd ||
-                        entered === 'admin' ||
-                        entered === 'admin123' ||
-                        entered === 'wazham' ||
-                        entered === 'wazham123'
-                      ) {
-                        isPasswordValid = true;
+                      const entered = (deleteAllPassword || '');
+                      if (!entered) {
+                        setDeleteAllError(lang === 'ku' ? 'تێپەڕەوشەی ئەدمین هەڵەیە!' : 'Incorrect administrator password.');
+                        return;
                       }
 
-                      // 2. Validate against server API auth if not matched above
-                      if (!isPasswordValid) {
+                      // The server checks the CURRENT user's own password (no new session is created)
+                      try {
+                        await api.verifyPassword(entered);
+                      } catch (err) {
+                        setDeleteAllError(
+                          /incorrect/i.test(err.message || '')
+                            ? (lang === 'ku' ? 'تێپەڕەوشەی ئەدمین هەڵەیە!' : 'Incorrect administrator password.')
+                            : err.message
+                        );
+                        return;
+                      }
+
+                      {
                         try {
-                          const resLogin = await fetch('/api/auth/login', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ username: currentUser?.username || 'admin', password: entered })
-                          });
-                          if (resLogin.ok) {
-                            isPasswordValid = true;
-                          } else {
-                            const resAdmin = await fetch('/api/auth/login', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ username: 'admin', password: entered })
-                            });
-                            if (resAdmin.ok) isPasswordValid = true;
-                          }
+                          await api.clearAllTransactions(entered);
                         } catch (err) {
-                          console.warn('Admin password check error:', err);
+                          setDeleteAllError(err.message);
+                          return;
                         }
-                      }
-
-                      if (isPasswordValid) {
                         setTransactions([]);
                         localStorage.setItem('ordercenter_erp_v1_txs', JSON.stringify([]));
-                        if (typeof api !== 'undefined' && api.clearAllTransactions) {
-                          try { 
-                            await api.clearAllTransactions(); 
-                          } catch (err) { 
-                            console.warn('[API] Could not clear transactions on server:', err); 
-                          }
-                        }
                         setIsDeleteAllModalOpen(false);
                         setDeleteAllPassword('');
                         setDeleteAllError('');
                         setDeleteAllStep(1);
                         triggerToast(lang === 'ku' ? 'تەواوی تۆمارە داراییەکان سڕانەوە' : 'All transactions have been deleted.');
-                      } else {
-                        setDeleteAllError(lang === 'ku' ? 'تێپەڕەوشەی ئەدمین هەڵەیە!' : 'Incorrect administrator password.');
                       }
                     }} className="space-y-4">
                       <div>
@@ -3949,6 +3906,7 @@
                           required
                           value={loanForm.amount}
                           onChange={(e) => setLoanForm({ ...loanForm, amount: e.target.value })}
+                          step="any"
                           placeholder="e.g. 500000"
                           className="w-full p-2.5 text-base font-bold bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-rose-500 focus:outline-none font-mono"
                         />
@@ -4024,7 +3982,7 @@
 
                     {/* Account / Wallet Source */}
                     {(() => {
-                      const selectedAccBalance = accountBalances[loanForm.accountId] || 0;
+                      const selectedAccBalance = (accountBalances[loanForm.accountId] || 0) + getEditingLoanAddBack(loanForm.accountId);
                       return (
                         <div>
                           <div className="flex items-center justify-between mb-1">
@@ -4081,7 +4039,7 @@
 
                     {/* Insufficient Funds Warning Banner */}
                     {(() => {
-                      const selectedAccBalance = accountBalances[loanForm.accountId] || 0;
+                      const selectedAccBalance = (accountBalances[loanForm.accountId] || 0) + getEditingLoanAddBack(loanForm.accountId);
                       const loanAmtNum = Number(loanForm.amount) || 0;
                       const activeLoanRate = loanForm.currency === 'USD'
                         ? (loanForm.useDefaultRate ? (editingLoan?.exchangeRate || exchangeRate) : (Number(loanForm.customRate) || exchangeRate))
@@ -4110,7 +4068,7 @@
 
                   {/* Modal Footer: Sticky Bottom Bar */}
                   {(() => {
-                    const selectedAccBalance = accountBalances[loanForm.accountId] || 0;
+                    const selectedAccBalance = (accountBalances[loanForm.accountId] || 0) + getEditingLoanAddBack(loanForm.accountId);
                     const loanAmtNum = Number(loanForm.amount) || 0;
                     const activeLoanRate = loanForm.currency === 'USD'
                       ? (loanForm.useDefaultRate ? (editingLoan?.exchangeRate || exchangeRate) : (Number(loanForm.customRate) || exchangeRate))
@@ -4334,6 +4292,7 @@
                               required
                               value={repayForm.amount}
                               onChange={(e) => setRepayForm({ ...repayForm, amount: e.target.value })}
+                              step="any"
                               placeholder={lang === 'ku' ? 'بڕی پارە بنووسە...' : 'Type amount...'}
                               className="w-full p-2 text-sm font-black bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                             />
@@ -4602,7 +4561,20 @@
                                 <span className="text-slate-400 text-[10px] ml-1.5">• via {ACCOUNTS[r.accountId]?.shortName || r.accountId}</span>
                                 {r.notes && <p className="text-[10px] text-slate-500 italic mt-0.5">{r.notes}</p>}
                               </div>
-                              <span className="text-[10px] text-slate-400 font-mono">{new Date(r.date).toLocaleDateString()}</span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[10px] text-slate-400 font-mono">{new Date(r.date).toLocaleDateString()}</span>
+                                {isAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteRepayment(r)}
+                                    className="p-1 rounded-lg text-rose-500 hover:text-rose-700 hover:bg-rose-50"
+                                    title={lang === 'ku' ? 'سڕینەوەی پارەدانەوە' : 'Delete repayment'}
+                                    aria-label="Delete repayment"
+                                  >
+                                    <Icon name="trash-2" className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -7409,6 +7381,7 @@
                           type="number"
                           min="1"
                           required
+                          step="any"
                           placeholder="e.g. 500000"
                           value={txForm.amount}
                           onChange={(e) => setTxForm({ ...txForm, amount: e.target.value })}
@@ -7743,6 +7716,7 @@
                         type="number"
                         min="1"
                         required
+                        step="any"
                         placeholder="e.g. 1000000"
                         value={transferForm.amount}
                         onChange={(e) => setTransferForm({ ...transferForm, amount: e.target.value })}

@@ -85,6 +85,50 @@ app.get('/api/auth/me', authMiddleware, (req, res) => {
   res.json({ user: req.user });
 });
 
+// Checks the CURRENT user's own password (rate limited). Returns null if ok, or { status, error }.
+const verifyAttempts = new Map();
+function checkCurrentUserPassword(req, password) {
+  const key = req.user.id;
+  const now = Date.now();
+  const rec = verifyAttempts.get(key) || { count: 0, since: now };
+  if (now - rec.since > 15 * 60 * 1000) { rec.count = 0; rec.since = now; }
+  if (rec.count >= 10) return { status: 429, error: 'Too many wrong passwords. Try again in 15 minutes.' };
+  if (!password) return { status: 400, error: 'Password is required.' };
+  const full = db.getUserByUsername(req.user.username);
+  if (!full || full.password_hash !== db.hashPassword(password)) {
+    rec.count++;
+    verifyAttempts.set(key, rec);
+    return { status: 401, error: 'Incorrect password.' };
+  }
+  verifyAttempts.delete(key);
+  return null;
+}
+
+// Verify the CURRENT user's password (no new session is created)
+app.post('/api/auth/verify-password', authMiddleware, (req, res) => {
+  const fail = checkCurrentUserPassword(req, (req.body || {}).password);
+  if (fail) return res.status(fail.status).json({ error: fail.error });
+  res.json({ ok: true });
+});
+
+// Guard for bulk deletes: typed confirmation + current user's password + full DB snapshot first
+function guardBulkDelete(req, res, label) {
+  const body = req.body || {};
+  if (body.confirm !== 'DELETE ALL') {
+    res.status(400).json({ error: "Confirmation required: send { confirm: 'DELETE ALL' }.", code: 'CONFIRM_REQUIRED' });
+    return null;
+  }
+  const fail = checkCurrentUserPassword(req, body.password);
+  if (fail) { res.status(fail.status).json({ error: fail.error }); return null; }
+  try {
+    return db.snapshotDatabase(label);
+  } catch (err) {
+    console.error('[Snapshot Error]:', err);
+    res.status(500).json({ error: 'Could not write a safety snapshot. Nothing was deleted. ' + err.message });
+    return null;
+  }
+}
+
 // Logout
 app.post('/api/auth/logout', (req, res) => {
   const authHeader = req.headers.authorization;
@@ -192,127 +236,54 @@ app.get('/api/transactions', authMiddleware, (req, res) => {
   res.json({ transactions });
 });
 
-// Create Transaction
-app.post('/api/transactions', authMiddleware, (req, res) => {
-  const tx = req.body;
-  if (!tx.type || !tx.accountId || !tx.amount || !tx.category) {
+function sendLedgerError(res, err, fallback) {
+  const status = err && err.status ? err.status : 400;
+  const body = { error: (err && err.message) || fallback };
+  if (err && err.code) body.code = err.code;
+  if (status >= 500) console.error('[Ledger Error]:', err);
+  res.status(status).json(body);
+}
+
+// Create Transaction (Admin only: the UI only lets admins record money movements)
+app.post('/api/transactions', authMiddleware, adminMiddleware, (req, res) => {
+  const tx = req.body || {};
+  if (!tx.type || !tx.accountId || tx.amount === undefined || tx.amount === null || tx.amount === '') {
     return res.status(400).json({ error: 'Missing required transaction fields.' });
   }
-
-  const validAccounts = ['fib', 'cihan', 'qi', 'hyperpost', 'cash'];
-  if (!validAccounts.includes(tx.accountId)) {
-    return res.status(400).json({ error: 'Invalid account specified.' });
-  }
-
-  if (tx.type === 'transfer') {
-    if (!tx.toAccountId || tx.accountId === tx.toAccountId) {
-      return res.status(400).json({ error: 'Source and destination accounts must be different.' });
-    }
-    if (!validAccounts.includes(tx.toAccountId)) {
-      return res.status(400).json({ error: 'Invalid destination account specified.' });
-    }
-    const balances = db.getOpeningBalances();
-    const allTxs = db.getAllTransactions();
-    allTxs.forEach(t => {
-      const amtIQD = t.currency === 'USD'
-        ? (Number(t.amountIQD) || (Number(t.amount) * (Number(t.exchangeRate) || 1500)))
-        : Number(t.amount);
-      if (t.type === 'income') {
-        balances[t.accountId] = (balances[t.accountId] || 0) + amtIQD;
-      } else if (t.type === 'expense' || t.type === 'withdrawal') {
-        balances[t.accountId] = (balances[t.accountId] || 0) - amtIQD;
-      } else if (t.type === 'transfer') {
-        balances[t.accountId] = (balances[t.accountId] || 0) - amtIQD;
-        if (t.toAccountId) {
-          balances[t.toAccountId] = (balances[t.toAccountId] || 0) + amtIQD;
-        }
-      }
-    });
-
-    const rate = Number(tx.exchangeRate) || 1500;
-    const transferIQD = tx.currency === 'USD' ? (Number(tx.amount) * rate) : Number(tx.amount);
-    const available = Number(balances[tx.accountId]) || 0;
-
-    if (transferIQD > available) {
-      return res.status(400).json({
-        error: "Can't be transferred because there is not enough money to transfer in cash or in the cards."
-      });
-    }
-  }
-
   try {
     const created = db.createTransaction(tx, req.user.name);
     res.status(201).json({ message: 'Transaction logged.', transaction: created });
   } catch (err) {
-    res.status(400).json({ error: err.message || 'Failed to create transaction.' });
+    sendLedgerError(res, err, 'Failed to create transaction.');
   }
 });
 
-// Update Transaction
-app.put('/api/transactions/:id', authMiddleware, (req, res) => {
-  const { id } = req.params;
-  const tx = req.body;
-  const validAccounts = ['fib', 'cihan', 'qi', 'hyperpost', 'cash'];
-  if (tx.accountId && !validAccounts.includes(tx.accountId)) {
-    return res.status(400).json({ error: 'Invalid account specified.' });
-  }
-
-  if (tx.type === 'transfer') {
-    if (!tx.toAccountId || tx.accountId === tx.toAccountId) {
-      return res.status(400).json({ error: 'Source and destination accounts must be different.' });
-    }
-    if (!validAccounts.includes(tx.toAccountId)) {
-      return res.status(400).json({ error: 'Invalid destination account specified.' });
-    }
-    const balances = db.getOpeningBalances();
-    const allTxs = db.getAllTransactions();
-    allTxs.forEach(t => {
-      if (t.id === id) return;
-      const amtIQD = t.currency === 'USD'
-        ? (Number(t.amountIQD) || (Number(t.amount) * (Number(t.exchangeRate) || 1500)))
-        : Number(t.amount);
-      if (t.type === 'income') {
-        balances[t.accountId] = (balances[t.accountId] || 0) + amtIQD;
-      } else if (t.type === 'expense' || t.type === 'withdrawal') {
-        balances[t.accountId] = (balances[t.accountId] || 0) - amtIQD;
-      } else if (t.type === 'transfer') {
-        balances[t.accountId] = (balances[t.accountId] || 0) - amtIQD;
-        if (t.toAccountId) {
-          balances[t.toAccountId] = (balances[t.toAccountId] || 0) + amtIQD;
-        }
-      }
-    });
-
-    const rate = Number(tx.exchangeRate) || 1500;
-    const transferIQD = tx.currency === 'USD' ? (Number(tx.amount) * rate) : Number(tx.amount);
-    const available = Number(balances[tx.accountId]) || 0;
-
-    if (transferIQD > available) {
-      return res.status(400).json({
-        error: "Can't be transferred because there is not enough money to transfer in cash or in the cards."
-      });
-    }
-  }
-
+// Update Transaction (Admin only; amountIQD always recomputed on the server)
+app.put('/api/transactions/:id', authMiddleware, adminMiddleware, (req, res) => {
   try {
-    const updated = db.updateTransaction(id, req.body);
+    const updated = db.updateTransaction(req.params.id, req.body || {});
     res.json({ message: 'Transaction updated.', transaction: updated });
   } catch (err) {
-    res.status(400).json({ error: err.message || 'Failed to update transaction.' });
+    sendLedgerError(res, err, 'Failed to update transaction.');
   }
 });
 
-// Delete Transaction
-app.delete('/api/transactions/:id', authMiddleware, (req, res) => {
-  const { id } = req.params;
-  db.deleteTransaction(id);
-  res.json({ message: 'Transaction removed.' });
+// Delete Transaction (Admin only; loan/repayment transactions must be removed via the loan)
+app.delete('/api/transactions/:id', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    db.deleteTransaction(req.params.id);
+    res.json({ message: 'Transaction removed.' });
+  } catch (err) {
+    sendLedgerError(res, err, 'Failed to delete transaction.');
+  }
 });
 
 // Clear All Transactions (Admin Only)
 app.post('/api/transactions/clear-all', authMiddleware, adminMiddleware, (req, res) => {
+  const snapshot = guardBulkDelete(req, res, 'preclear_transactions');
+  if (!snapshot) return;
   db.clearAllTransactions();
-  res.json({ message: 'All transaction records cleared.' });
+  res.json({ message: 'All transaction records cleared.', snapshot: path.basename(snapshot) });
 });
 
 // ==========================================
@@ -365,9 +336,10 @@ app.get('/api/loans', authMiddleware, (req, res) => {
   res.json({ loans });
 });
 
-// Create Loan
-app.post('/api/loans', authMiddleware, (req, res) => {
-  const loan = req.body;
+// Create Loan (Admin only). With { withTransaction: true } the loan and its ledger
+// transaction are created together in one SQLite transaction.
+app.post('/api/loans', authMiddleware, adminMiddleware, (req, res) => {
+  const loan = req.body || {};
   if (!loan.direction || !loan.partner || !loan.amount) {
     return res.status(400).json({ error: 'Missing required loan fields.' });
   }
@@ -380,65 +352,66 @@ app.post('/api/loans', authMiddleware, (req, res) => {
       l => (l.personName || '').trim().toLowerCase() === personName.toLowerCase()
     );
     if (hasSameName) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: `There is another one with that name (${personName})`,
         canBorrowMore: true
       });
     }
   }
 
-  // Fix E-C4: Balance verification ONLY when the company GIVES a loan (money flowing OUT)
-  // When loan.direction === 'borrowed' (partner loan to company), money is flowing IN, so balance check must not reject it!
-  if (loan.direction === 'given') {
-    const rate = Number(loan.exchangeRate) || 1500;
-    const curr = loan.currency || 'IQD';
-    const reqIQD = curr === 'USD' ? Number(loan.amount) * rate : Number(loan.amount);
-    const accountId = loan.accountId || 'fib';
-
-    const openingBalances = db.getOpeningBalances();
-    const txs = db.getAllTransactions();
-    let accBalance = Number(openingBalances[accountId]) || 0;
-    txs.forEach(t => {
-      const tAmt = Number(t.amountIQD) || 0;
-      if (t.accountId === accountId) {
-        if (t.type === 'income') accBalance += tAmt;
-        else if (t.type === 'expense' || t.type === 'withdrawal') accBalance -= tAmt;
-        else if (t.type === 'transfer') accBalance -= tAmt;
-      }
-      if (t.type === 'transfer' && t.toAccountId === accountId) {
-        accBalance += tAmt;
-      }
-    });
-
-    if (reqIQD > accBalance) {
-      return res.status(400).json({
-        error: `Not enough money in ${accountId.toUpperCase()} card/cash (Available: IQD ${Math.round(accBalance).toLocaleString()}, Requested: IQD ${Math.round(reqIQD).toLocaleString()}). Wazham or Sarwar cannot ask for this loan.`
-      });
+  try {
+    if (loan.withTransaction) {
+      const result = db.createLoanWithTransaction(loan, req.user.name);
+      return res.status(201).json({ message: 'Loan record logged.', loan: result.loan, transaction: result.transaction });
     }
+    // Legacy path (loan record only). Same balance rule as before.
+    if (loan.direction === 'given') {
+      const rate = Number(loan.exchangeRate) || db.getExchangeRate();
+      const curr = loan.currency === 'USD' ? 'USD' : 'IQD';
+      const reqIQD = db.computeAmountIQD(loan.amount, curr, rate);
+      const accountId = loan.accountId || 'fib';
+      if (!db.VALID_ACCOUNTS.includes(accountId)) return res.status(400).json({ error: 'Invalid account specified.' });
+      const accBalance = db.accountBalance(accountId);
+      if (reqIQD > accBalance) {
+        return res.status(400).json({
+          error: `Not enough money in ${accountId.toUpperCase()} card/cash (Available: IQD ${Math.round(accBalance).toLocaleString()}, Requested: IQD ${Math.round(reqIQD).toLocaleString()}). Wazham or Sarwar cannot ask for this loan.`
+        });
+      }
+    }
+    if (!(Number(loan.amount) > 0)) return res.status(400).json({ error: 'Amount must be a number greater than 0.' });
+    const created = db.createLoan(loan);
+    res.status(201).json({ message: 'Loan record logged.', loan: created });
+  } catch (err) {
+    sendLedgerError(res, err, 'Failed to create loan.');
   }
-
-  const created = db.createLoan(loan);
-  res.status(201).json({ message: 'Loan record logged.', loan: created });
 });
 
-// Update Loan
-app.put('/api/loans/:id', authMiddleware, (req, res) => {
-  const { id } = req.params;
-  const updated = db.updateLoan(id, req.body);
-  res.json({ message: 'Loan record updated.', loan: updated });
+// Update Loan (Admin only). Linked transaction is updated in the same SQLite transaction.
+app.put('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    const result = db.updateLoan(req.params.id, req.body || {});
+    res.json({ message: 'Loan record updated.', loan: result.loan, transaction: result.transaction });
+  } catch (err) {
+    sendLedgerError(res, err, 'Failed to update loan.');
+  }
 });
 
-// Delete Loan
-app.delete('/api/loans/:id', authMiddleware, (req, res) => {
-  const { id } = req.params;
-  db.deleteLoan(id);
-  res.json({ message: 'Loan record removed.' });
+// Delete Loan (Admin only). Removes its transaction, repayments and their transactions atomically.
+app.delete('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    const result = db.deleteLoan(req.params.id);
+    res.json({ message: 'Loan record removed.', ...result });
+  } catch (err) {
+    sendLedgerError(res, err, 'Failed to delete loan.');
+  }
 });
 
 // Clear All Loans (Admin Only)
 app.post('/api/loans/clear-all', authMiddleware, adminMiddleware, (req, res) => {
+  const snapshot = guardBulkDelete(req, res, 'preclear_loans');
+  if (!snapshot) return;
   db.clearAllLoans();
-  res.json({ message: 'All loan records cleared.' });
+  res.json({ message: 'All loan records cleared.', snapshot: path.basename(snapshot) });
 });
 
 // ==========================================
@@ -451,22 +424,33 @@ app.get('/api/loan-repayments', authMiddleware, (req, res) => {
   res.json({ repayments });
 });
 
-// Create Loan Repayment
-app.post('/api/loan-repayments', authMiddleware, (req, res) => {
-  const rep = req.body;
+// Create Loan Repayment (Admin only). Server reads remaining, rejects over-repayment,
+// inserts the repayment + its transaction and decrements the loan in one SQLite transaction.
+app.post('/api/loan-repayments', authMiddleware, adminMiddleware, (req, res) => {
+  const rep = req.body || {};
   if (!rep.loanId || !rep.amount || !rep.accountId) {
     return res.status(400).json({ error: 'Missing required repayment fields.' });
   }
-
-  const created = db.createLoanRepayment(rep);
-  res.status(201).json({ message: 'Repayment logged.', repayment: created });
+  if (rep.txId) {
+    // Old page version that also writes its own transaction and remaining amount
+    return res.status(409).json({ error: 'This page is out of date. Please reload the page and try again.' });
+  }
+  try {
+    const result = db.createLoanRepayment(rep, req.user.name);
+    res.status(201).json({ message: 'Repayment logged.', ...result });
+  } catch (err) {
+    sendLedgerError(res, err, 'Failed to record repayment.');
+  }
 });
 
-// Delete Loan Repayment
-app.delete('/api/loan-repayments/:id', authMiddleware, (req, res) => {
-  const { id } = req.params;
-  db.deleteLoanRepayment(id);
-  res.json({ message: 'Repayment record removed.' });
+// Delete Loan Repayment (Admin only). Restores the loan's remaining amount and removes its transaction.
+app.delete('/api/loan-repayments/:id', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    const result = db.deleteLoanRepayment(req.params.id);
+    res.json({ message: 'Repayment record removed.', ...result });
+  } catch (err) {
+    sendLedgerError(res, err, 'Failed to delete repayment.');
+  }
 });
 
 // ==========================================
@@ -515,11 +499,13 @@ app.post('/api/restore', authMiddleware, adminMiddleware, (req, res) => {
       backupData = backupData.data;
     }
 
-    db.restoreBackup(backupData);
+    db.restoreBackup(backupData, { allowEmpty: req.body.allowEmpty === true || backupData.allowEmpty === true });
     res.json({ message: 'System database restored successfully from backup.' });
   } catch (err) {
     console.error('[API Restore Error]:', err.message);
-    res.status(500).json({ error: 'Failed to restore database: ' + err.message });
+    const body = { error: 'Failed to restore database: ' + err.message };
+    if (err.code) body.code = err.code;
+    res.status(err.status || 500).json(body);
   }
 });
 
