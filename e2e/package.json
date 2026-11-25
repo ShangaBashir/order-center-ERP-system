@@ -1,0 +1,7 @@
+{
+  "name": "ordercenter-erp-e2e",
+  "private": true,
+  "description": "End-to-end Playwright suite for the Order Center ERP (runs only against throwaway local copies)",
+  "scripts": { "test": "playwright test" },
+  "devDependencies": { "@playwright/test": "1.49.1" }
+}
