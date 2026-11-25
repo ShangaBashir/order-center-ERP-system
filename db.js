@@ -351,6 +351,11 @@ function normaliseTx(tx) {
   return { ...tx, type, currency, amount, exchangeRate: rate, amountIQD: computeAmountIQD(amount, currency, rate), toAccountId };
 }
 
+const MISSING_LOAN_TX_MSG = "This loan's original entry is missing; it can't be deleted or changed automatically. Contact the administrator.";
+function loanTxMissing(loan) {
+  return !!loan.tx_id && !db.prepare('SELECT id FROM transactions WHERE id = ?').get(loan.tx_id);
+}
+
 const LOAN_LINK_MSG = 'This transaction belongs to a loan. Edit or delete the loan (or its repayment) instead.';
 
 // DB Operations
@@ -690,6 +695,11 @@ module.exports = {
     const status = remaining === 0 ? 'paid' : 'active';
 
     const linkedTx = existing.tx_id ? db.prepare('SELECT * FROM transactions WHERE id = ?').get(existing.tx_id) : null;
+    if (existing.tx_id && !linkedTx) {
+      const moneyChanged = amount !== roundMoney(existing.amount, oldCurrency) || currency !== oldCurrency
+        || (currency === 'USD' && rate !== (Number(existing.exchange_rate) || rate)) || accountId !== existing.account_id || direction !== existing.direction;
+      if (moneyChanged) throw new LedgerError(MISSING_LOAN_TX_MSG, 409, { code: 'LOAN_ENTRY_MISSING' });
+    }
     const newIQD = computeAmountIQD(amount, currency, rate);
     if (direction === 'given') {
       const oldIQD = linkedTx ? rowAmountIQD(linkedTx) : 0;
@@ -732,6 +742,7 @@ module.exports = {
   deleteLoan: (id) => atomic(() => {
     const loan = db.prepare('SELECT * FROM loans WHERE id = ?').get(id);
     if (!loan) throw new LedgerError('Loan not found.', 404);
+    if (loanTxMissing(loan)) throw new LedgerError(MISSING_LOAN_TX_MSG, 409, { code: 'LOAN_ENTRY_MISSING' });
     const reps = db.prepare('SELECT id, tx_id FROM loan_repayments WHERE loan_id = ?').all(id);
     const delTx = db.prepare('DELETE FROM transactions WHERE id = ?');
     const removedTxIds = [];
@@ -1095,6 +1106,22 @@ module.exports = {
             );
           }
         });
+      }
+
+      // Old-format backup without a repayments list: keep existing repayments only if none would be
+      // left pointing at a loan or entry that is no longer there. Otherwise refuse (nothing is deleted).
+      if (!hasLoanReps && (replaceTxs || replaceLoans)) {
+        const orphans = db.prepare(`
+          SELECT COUNT(*) AS c FROM loan_repayments r
+          WHERE NOT EXISTS (SELECT 1 FROM loans l WHERE l.id = r.loan_id)
+             OR (r.tx_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.id = r.tx_id))
+        `).get().c;
+        if (orphans > 0) {
+          const err = new Error(`This backup has no repayments list, and ${orphans} existing repayment(s) would point at loans or entries that the backup does not contain. Restore refused; nothing was changed. Use a backup that includes loanRepayments.`);
+          err.status = 400;
+          err.code = 'REPAYMENTS_WOULD_ORPHAN';
+          throw err;
+        }
       }
 
       db.exec('COMMIT');

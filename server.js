@@ -61,35 +61,57 @@ app.use(['/api/transactions', '/api/loans', '/api/loan-repayments', '/api/balanc
   return requireCurrentClient(req, res, next);
 });
 
-// Login brute-force limit: 10 failures per username + IP per 15 minutes
-const loginFailures = new Map();
-function loginKey(req, username) {
-  return `${String(username || '').trim().toLowerCase()}|${req.ip}`;
+// Login brute-force protection.
+// Per visitor IP: 10 failures in 15 minutes -> that IP gets 429 until the window ends.
+// Per username: after 5 failures only a short delay (never a lock), so nobody can lock 'admin' out.
+// The real visitor IP is CF-Connecting-IP (set by Cloudflare) or the socket address; X-Forwarded-For is not trusted.
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const ipFailures = new Map();
+const userFailures = new Map();
+function clientIp(req) {
+  const cf = req.headers['cf-connecting-ip'];
+  return (typeof cf === 'string' && cf.trim()) ? cf.trim() : (req.socket.remoteAddress || 'unknown');
 }
+function liveEntry(map, key, now) {
+  const e = map.get(key);
+  if (e && now - e.since > LOGIN_WINDOW_MS) { map.delete(key); return null; }
+  return e || null;
+}
+function bumpFailure(map, key, now) {
+  const e = liveEntry(map, key, now) || { count: 0, since: now };
+  e.count++;
+  map.set(key, e);
+}
+setInterval(() => {
+  const now = Date.now();
+  [ipFailures, userFailures].forEach(m => { for (const [k, e] of m) if (now - e.since > LOGIN_WINDOW_MS) m.delete(k); });
+}, 60 * 1000).unref();
 
 // ==========================================
 // AUTHENTICATION ROUTES
 // ==========================================
 
 // Login (Fix E-C1: Removed GitHub master password backdoor; checks actual stored password hash)
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const { username, password } = req.body;
   if (!username || !password) {
     return res.status(400).json({ error: 'Username and password are required.' });
   }
 
-  const key = loginKey(req, username);
   const now = Date.now();
-  const rec = loginFailures.get(key);
-  if (rec && now - rec.since > 15 * 60 * 1000) loginFailures.delete(key);
-  const cur = loginFailures.get(key);
-  if (cur && cur.count >= 10) {
-    return res.status(429).json({ error: 'Too many failed sign-in attempts. Try again in 15 minutes.' });
+  const ip = clientIp(req);
+  const uname = String(username || '').trim().toLowerCase();
+  const ipRec = liveEntry(ipFailures, ip, now);
+  if (ipRec && ipRec.count >= 10) {
+    return res.status(429).json({ error: 'Too many failed sign-in attempts from this connection. Try again in 15 minutes.' });
+  }
+  const userRec = liveEntry(userFailures, uname, now);
+  if (userRec && userRec.count >= 5) {
+    await new Promise(r => setTimeout(r, 1500));
   }
   const noteFailure = () => {
-    const r = loginFailures.get(key) || { count: 0, since: now };
-    r.count++;
-    loginFailures.set(key, r);
+    bumpFailure(ipFailures, ip, now);
+    bumpFailure(userFailures, uname, now);
   };
 
   const user = db.getUserByUsername(username);
@@ -106,7 +128,8 @@ app.post('/api/auth/login', (req, res) => {
     noteFailure();
     return res.status(401).json({ error: 'Incorrect password. Please try again.' });
   }
-  loginFailures.delete(key);
+  ipFailures.delete(ip);
+  userFailures.delete(uname);
 
   const token = db.createSession(user.id);
   res.json({

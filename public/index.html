@@ -341,6 +341,9 @@
 
     const PARTNERS = ['Sarwar', 'Wazham'];
 
+    // Loan/repayment categories are recorded only from the loan screens, never from the normal form
+    const LOAN_ONLY_CATEGORIES = ['company loan (taken)', 'company loan (given)', 'partner loan repayment', 'company loan repayment'];
+
     const DEFAULT_CATEGORIES = {
       income: [
         'Delivery Settlement',
@@ -6970,12 +6973,22 @@
                     <p className="text-xs text-slate-500 mt-1">Switch features on or off for everyone. Takes effect at once.</p>
                   </div>
                   {[
-                    { key: 'feature_delete_repayment', label: 'Delete repayment', desc: 'Shows the delete button on each repayment in Loan Details. When off, the button is hidden and the server refuses repayment deletes.' }
+                    {
+                      key: 'feature_delete_repayment',
+                      label: 'Delete repayment',
+                      desc: {
+                        en: 'Shows the delete button on each repayment in Loan Details. When off, the button is hidden and the server refuses repayment deletes.',
+                        ckb: 'دوگمەی سڕینەوە لەسەر هەر پارەدانەوەیەک لە وردەکاری قەرزدا پیشان دەدات. کاتێک کوژاوەیە، دوگمەکە دەشاردرێتەوە و سێرڤەر سڕینەوەی پارەدانەوە ڕەت دەکاتەوە.',
+                        ar: 'يُظهر زر الحذف لكل دفعة سداد في تفاصيل القرض. عند الإيقاف يُخفى الزر ويرفض الخادم حذف الدفعات.'
+                      }
+                    }
                   ].map(f => (
                     <label key={f.key} className="flex items-start justify-between gap-4 p-3 rounded-2xl bg-slate-50 border border-slate-200 cursor-pointer">
                       <div>
                         <div className="text-sm font-bold text-slate-900">{f.label}</div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">{f.desc}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">{f.desc.en}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5" dir="rtl" lang="ckb">{f.desc.ckb}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5" dir="rtl" lang="ar">{f.desc.ar}</div>
                       </div>
                       <input
                         type="checkbox"
@@ -7674,7 +7687,9 @@
                           onChange={(e) => setTxForm({ ...txForm, category: e.target.value })}
                           className="w-full py-1.5 px-2.5 text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                         >
-                          {(categories[txForm.type] || categories['expense'] || []).map((cat) => (
+                          {(categories[txForm.type] || categories['expense'] || [])
+                            .filter((cat) => !LOAN_ONLY_CATEGORIES.includes(String(cat).toLowerCase().trim()) || cat === txForm.category)
+                            .map((cat) => (
                             <option key={cat} value={cat}>{cat}</option>
                           ))}
                         </select>
