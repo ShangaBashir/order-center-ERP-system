@@ -17,6 +17,15 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(password + salt).digest('hex');
 }
 
+// Constant-time check of a password against a stored hash
+function passwordMatches(password, storedHash) {
+  if (typeof password !== 'string' || typeof storedHash !== 'string') return false;
+  const a = Buffer.from(hashPassword(password), 'utf8');
+  const b = Buffer.from(storedHash, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 // Initialize tables
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -185,19 +194,39 @@ function atomic(fn) {
   txDepth++;
   try {
     const result = fn();
-    txDepth--;
     db.exec('COMMIT');
     return result;
   } catch (err) {
-    txDepth--;
     try { db.exec('ROLLBACK'); } catch (_) {}
     throw err;
+  } finally {
+    txDepth--;
   }
 }
 
+// IQD value of a stored transaction row, computed EXACTLY like the screen (toIQD in index.html):
+// non-USD rows use `amount`; USD rows use the stored amount_iqd, falling back to amount * rate.
 function rowAmountIQD(t) {
+  const currency = t.currency || 'IQD';
+  if (currency !== 'USD') return Number(t.amount) || 0;
   if (t.amount_iqd !== null && t.amount_iqd !== undefined) return Number(t.amount_iqd) || 0;
-  return t.currency === 'USD' ? Number(t.amount) * (Number(t.exchange_rate) || 1500) : Number(t.amount) || 0;
+  return (Number(t.amount) || 0) * (Number(t.exchange_rate) || 1500);
+}
+
+// All five account balances, same rules as the screen's accountBalances
+function allAccountBalances() {
+  const balances = { fib: 0, cihan: 0, qi: 0, hyperpost: 0, cash: 0 };
+  db.prepare('SELECT account_id, amount FROM opening_balances').all().forEach(r => { balances[r.account_id] = Number(r.amount) || 0; });
+  db.prepare('SELECT type, account_id, to_account_id, amount, currency, exchange_rate, amount_iqd FROM transactions').all().forEach(t => {
+    const v = rowAmountIQD(t);
+    if (t.type === 'income') balances[t.account_id] = (balances[t.account_id] || 0) + v;
+    else if (t.type === 'expense' || t.type === 'withdrawal') balances[t.account_id] = (balances[t.account_id] || 0) - v;
+    else if (t.type === 'transfer') {
+      balances[t.account_id] = (balances[t.account_id] || 0) - v;
+      if (t.to_account_id) balances[t.to_account_id] = (balances[t.to_account_id] || 0) + v;
+    }
+  });
+  return balances;
 }
 
 // Current IQD balance of one account (opening + all transactions), optionally ignoring some tx ids
@@ -215,6 +244,22 @@ function accountBalance(accountId, excludeTxIds = []) {
     if (t.type === 'transfer' && t.to_account_id === accountId) bal += v;
   });
   return bal;
+}
+
+// Feature switches stored in system_settings ('1' = on, '0' = off). Missing = default.
+const FEATURE_DEFAULTS = { feature_delete_repayment: true };
+function getFeatures() {
+  const out = { ...FEATURE_DEFAULTS };
+  Object.keys(FEATURE_DEFAULTS).forEach(k => {
+    const row = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(k);
+    if (row) out[k] = row.value === '1';
+  });
+  return out;
+}
+function setFeature(key, on) {
+  if (!(key in FEATURE_DEFAULTS)) throw new LedgerError('Unknown feature switch.', 400);
+  db.prepare('INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)').run(key, on ? '1' : '0', new Date().toISOString());
+  return getFeatures();
 }
 
 function findTxLink(txId) {
@@ -316,9 +361,13 @@ module.exports = {
   computeAmountIQD,
   atomic,
   accountBalance,
+  allAccountBalances,
   findTxLink,
+  getFeatures,
+  setFeature,
   db,
   hashPassword,
+  passwordMatches,
 
   // User Management
   getUserByUsername: (identifier) => {
@@ -503,8 +552,27 @@ module.exports = {
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     const file = path.join(backupsDir, `ordercenter_${String(label || 'snapshot').replace(/[^a-z0-9_-]/gi, '')}_${ts}.db`);
     db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+    // Keep only the newest 20 bulk-delete/reset database snapshots (JSON restore snapshots are untouched)
+    try {
+      const snaps = fs.readdirSync(backupsDir)
+        .filter(f => /^ordercenter_pre(clear|reset)[a-z_]*_.*\.db$/i.test(f))
+        .map(f => ({ f, t: fs.statSync(path.join(backupsDir, f)).mtimeMs }))
+        .sort((a, b) => b.t - a.t);
+      snaps.slice(20).forEach(x => fs.unlinkSync(path.join(backupsDir, x.f)));
+    } catch (e) { console.warn('[DB] Snapshot pruning skipped:', e.message); }
     return file;
   },
+
+  // Full reset (transactions, loans, repayments, opening balances to 0) in one SQLite transaction
+  resetEverything: () => atomic(() => {
+    db.prepare('DELETE FROM loan_repayments').run();
+    db.prepare('DELETE FROM loans').run();
+    db.prepare('DELETE FROM transactions').run();
+    const now = new Date().toISOString();
+    ['fib', 'cihan', 'qi', 'hyperpost', 'cash'].forEach(a =>
+      db.prepare('INSERT OR REPLACE INTO opening_balances (account_id, amount, updated_at) VALUES (?, 0, ?)').run(a, now));
+    return true;
+  }),
 
   clearAllTransactions: () => {
     db.prepare('DELETE FROM transactions').run();
@@ -871,9 +939,11 @@ module.exports = {
       throw err;
     }
     // Never replace a table with an empty list unless explicitly allowed
+    // When transactions are replaced, loans and repayments that are present (even empty) are replaced too,
+    // so no loan or repayment is left pointing at a deleted transaction.
     const replaceTxs = hasTxs && (data.transactions.length > 0 || allowEmpty);
-    const replaceLoans = hasLoans && (data.loans.length > 0 || allowEmpty);
-    const replaceLoanReps = hasLoanReps && (loanReps.length > 0 || allowEmpty);
+    const replaceLoans = hasLoans && (data.loans.length > 0 || allowEmpty || replaceTxs);
+    const replaceLoanReps = hasLoanReps && (loanReps.length > 0 || allowEmpty || replaceTxs || replaceLoans);
 
     // Safety Snapshot: Always write pre-restore safety copy to disk before making any changes
     try {

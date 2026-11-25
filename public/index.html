@@ -404,6 +404,7 @@
       
       headers: () => ({
         'Content-Type': 'application/json',
+        'X-ERP-Client': '2',
         ...(localStorage.getItem('ordercenter_token') ? { 'Authorization': `Bearer ${localStorage.getItem('ordercenter_token')}` } : {})
       }),
 
@@ -768,6 +769,23 @@
         return data.backup;
       },
 
+      async getFeatures() {
+        const res = await fetch('/api/settings/features', { headers: this.headers() });
+        const data = await this.safeJson(res, 'Failed to load feature switches');
+        return data.features || {};
+      },
+
+      async setFeature(key, enabled) {
+        const res = await fetch('/api/settings/features', { method: 'PUT', headers: this.headers(), body: JSON.stringify({ key, enabled }) });
+        const data = await this.safeJson(res, 'Failed to update feature switch');
+        return data.features || {};
+      },
+
+      async resetEverything(password) {
+        const res = await fetch('/api/system/reset', { method: 'POST', headers: this.headers(), body: JSON.stringify({ confirm: 'DELETE ALL', password }) });
+        return await this.safeJson(res, 'Failed to reset the system');
+      },
+
       async verifyPassword(password) {
         if (!isNodeBackend) return true;
         const res = await fetch('/api/auth/verify-password', {
@@ -979,6 +997,8 @@
               setLoanRepayments(serverRepayments);
               localStorage.setItem('ordercenter_loan_repayments_v1', JSON.stringify(serverRepayments));
             }
+
+            try { setFeatures(await api.getFeatures()); } catch (e) { console.warn('[API] features:', e.message); }
 
             if (me.role === 'admin') {
               const serverUsers = await api.getUsers();
@@ -1748,6 +1768,8 @@
       const [editingTx, setEditingTx] = useState(null);
       const [toastMessage, setToastMessage] = useState(null);
       const [confirmDialog, setConfirmDialog] = useState(null);
+      const [features, setFeatures] = useState({ feature_delete_repayment: true });
+      const [resetPwModal, setResetPwModal] = useState(null); // { password, error, busy }
       const [viewingTx, setViewingTx] = useState(null);
       const [isDeleteAllModalOpen, setIsDeleteAllModalOpen] = useState(false);
       const [deleteAllStep, setDeleteAllStep] = useState(1);
@@ -2807,8 +2829,17 @@
         });
       };
 
+      const handleToggleFeature = async (key, enabled) => {
+        try {
+          setFeatures(await api.setFeature(key, enabled));
+          triggerToast(enabled ? 'Switched on.' : 'Switched off.');
+        } catch (err) {
+          triggerToast(`Error: ${err.message}`);
+        }
+      };
+
       const handleDeleteRepayment = (rep) => {
-        if (!isAdmin || !rep) return;
+        if (!isAdmin || !rep || !features.feature_delete_repayment) return;
         setConfirmDialog({
           title: lang === 'ku' ? 'سڕینەوەی پارەدانەوە' : 'Delete Repayment',
           message: lang === 'ku'
@@ -2856,34 +2887,36 @@
           confirmLabel: lang === 'ku' ? 'سفرکردنەوەی گشتی' : 'Reset Everything to 0',
           confirmColor: 'bg-red-700 hover:bg-red-800',
           onConfirm: async () => {
-            const zeros = { fib: 0, cihan: 0, qi: 0, hyperpost: 0, cash: 0 };
-            const resetPassword = window.prompt(lang === 'ku' ? 'تێپەڕەوشەکەت بنووسە' : 'Enter your password to confirm the full reset:');
-            if (!resetPassword) { setConfirmDialog(null); return; }
-            try {
-              await api.verifyPassword(resetPassword);
-              await api.clearAllTransactions(resetPassword);
-              await api.clearAllLoans(resetPassword);
-              await api.setBalances(zeros);
-            } catch (err) {
-              triggerToast(lang === 'ku' ? `هەڵە: ${err.message}` : `Error: ${err.message}`);
-              setConfirmDialog(null);
-              if (typeof loadServerData === 'function') loadServerData();
-              return;
-            }
-            setTransactions([]);
-            setLoans([]);
-            setLoanRepayments([]);
-            setOpeningBalances(zeros);
-            setOpeningForm(zeros);
-            localStorage.setItem('ordercenter_erp_v1_txs', JSON.stringify([]));
-            localStorage.setItem('ordercenter_loans_v1', JSON.stringify([]));
-            localStorage.setItem('ordercenter_opening_balances', JSON.stringify(zeros));
-            triggerToast(lang === 'ku' ? 'سیستەمەکە بە تەواوی سفر کرایەوە' : 'System reset to zero.');
             setConfirmDialog(null);
+            setResetPwModal({ password: '', error: '', busy: false });
           }
         });
       };
 
+      // Runs after the password modal: server checks password, snapshots, and resets in one atomic step
+      const submitResetEverything = async (e) => {
+        e.preventDefault();
+        if (!resetPwModal || resetPwModal.busy) return;
+        if (!resetPwModal.password) { setResetPwModal({ ...resetPwModal, error: 'Password is required.' }); return; }
+        setResetPwModal({ ...resetPwModal, busy: true, error: '' });
+        try {
+          await api.resetEverything(resetPwModal.password);
+        } catch (err) {
+          setResetPwModal({ ...resetPwModal, busy: false, error: err.message });
+          return;
+        }
+        const zeros = { fib: 0, cihan: 0, qi: 0, hyperpost: 0, cash: 0 };
+        setTransactions([]);
+        setLoans([]);
+        setLoanRepayments([]);
+        setOpeningBalances(zeros);
+        setOpeningForm(zeros);
+        localStorage.setItem('ordercenter_erp_v1_txs', JSON.stringify([]));
+        localStorage.setItem('ordercenter_loans_v1', JSON.stringify([]));
+        localStorage.setItem('ordercenter_opening_balances', JSON.stringify(zeros));
+        setResetPwModal(null);
+        triggerToast(lang === 'ku' ? 'سیستەمەکە بە تەواوی سفر کرایەوە' : 'System reset to zero.');
+      };
       // Save Opening Balances & Exchange Rate from Settings Tab
       const handleSaveOpeningBalances = async (e) => {
         e.preventDefault();
@@ -3263,6 +3296,28 @@
           )}
 
           {/* Confirm Dialog */}
+          {resetPwModal && (
+            <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+              <form onSubmit={submitResetEverything} className="bg-white rounded-3xl p-6 w-full max-w-md shadow-2xl space-y-4">
+                <h3 className="text-base font-black text-slate-900">Confirm full reset</h3>
+                <p className="text-xs text-slate-500">Enter your own password. A copy of the database is saved before anything is deleted.</p>
+                <input
+                  type="password"
+                  autoFocus
+                  autoComplete="current-password"
+                  value={resetPwModal.password}
+                  onChange={(e) => setResetPwModal({ ...resetPwModal, password: e.target.value, error: '' })}
+                  className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold"
+                />
+                {resetPwModal.error && <p className="text-xs font-bold text-rose-600">{resetPwModal.error}</p>}
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setResetPwModal(null)} className="px-4 py-2 text-xs font-bold rounded-xl bg-slate-100">Cancel</button>
+                  <button type="submit" disabled={resetPwModal.busy} className="px-4 py-2 text-xs font-bold rounded-xl bg-red-700 text-white">Reset Everything to 0</button>
+                </div>
+              </form>
+            </div>
+          )}
+
           {confirmDialog && (
             <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
               <div className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 p-6 shadow-2xl space-y-4">
@@ -4563,7 +4618,7 @@
                               </div>
                               <div className="flex items-center gap-1.5 shrink-0">
                                 <span className="text-[10px] text-slate-400 font-mono">{new Date(r.date).toLocaleDateString()}</span>
-                                {isAdmin && (
+                                {isAdmin && features.feature_delete_repayment && (
                                   <button
                                     type="button"
                                     onClick={() => handleDeleteRepayment(r)}
@@ -6903,6 +6958,35 @@
                       </button>
                     </div>
                   </form>
+                </div>
+
+                {/* App Sections: owner on/off switches */}
+                <div className="p-6 sm:p-8 rounded-3xl bg-white border border-slate-200 shadow-sm space-y-4" data-testid="app-sections">
+                  <div className="border-b border-slate-100 pb-4">
+                    <h3 className="text-base font-black text-slate-900 flex items-center gap-2">
+                      <Icon name="toggle-right" className="w-5 h-5 text-indigo-600" />
+                      <span>App Sections</span>
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1">Switch features on or off for everyone. Takes effect at once.</p>
+                  </div>
+                  {[
+                    { key: 'feature_delete_repayment', label: 'Delete repayment', desc: 'Shows the delete button on each repayment in Loan Details. When off, the button is hidden and the server refuses repayment deletes.' }
+                  ].map(f => (
+                    <label key={f.key} className="flex items-start justify-between gap-4 p-3 rounded-2xl bg-slate-50 border border-slate-200 cursor-pointer">
+                      <div>
+                        <div className="text-sm font-bold text-slate-900">{f.label}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">{f.desc}</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label={f.label}
+                        data-feature={f.key}
+                        checked={!!features[f.key]}
+                        onChange={(e) => handleToggleFeature(f.key, e.target.checked)}
+                        className="mt-1 w-5 h-5 accent-indigo-600 shrink-0"
+                      />
+                    </label>
+                  ))}
                 </div>
 
                 {/* Full System Backup & Data Recovery Card */}

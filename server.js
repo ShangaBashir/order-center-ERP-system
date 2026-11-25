@@ -39,6 +39,34 @@ function adminMiddleware(req, res, next) {
   next();
 }
 
+// Pages older than this fix write loans/repayments in several separate calls and ignore errors.
+// Every ledger write must come from the current page, which sends this header.
+const CLIENT_VERSION_HEADER = 'x-erp-client';
+const MIN_CLIENT_VERSION = 2;
+const LOAN_CATEGORIES = ['company loan (taken)', 'company loan (given)', 'partner loan repayment', 'company loan repayment'];
+const OUTDATED_PAGE_MSG = 'This page is out of date. Please reload the page and try again.';
+function requireCurrentClient(req, res, next) {
+  const v = Number(req.headers[CLIENT_VERSION_HEADER]) || 0;
+  if (v >= MIN_CLIENT_VERSION) return next();
+  if (req.method === 'POST' && (req.baseUrl + req.path).replace(/\/$/, '') === '/api/transactions') {
+    const cat = String((req.body || {}).category || '').toLowerCase().trim();
+    if (LOAN_CATEGORIES.includes(cat)) {
+      return res.status(409).json({ error: 'Loan and repayment entries must be recorded from the loan screen. ' + OUTDATED_PAGE_MSG, code: 'OUTDATED_CLIENT' });
+    }
+  }
+  return res.status(409).json({ error: OUTDATED_PAGE_MSG, code: 'OUTDATED_CLIENT' });
+}
+app.use(['/api/transactions', '/api/loans', '/api/loan-repayments', '/api/balances', '/api/system', '/api/settings/features'], (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  return requireCurrentClient(req, res, next);
+});
+
+// Login brute-force limit: 10 failures per username + IP per 15 minutes
+const loginFailures = new Map();
+function loginKey(req, username) {
+  return `${String(username || '').trim().toLowerCase()}|${req.ip}`;
+}
+
 // ==========================================
 // AUTHENTICATION ROUTES
 // ==========================================
@@ -50,8 +78,23 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(400).json({ error: 'Username and password are required.' });
   }
 
+  const key = loginKey(req, username);
+  const now = Date.now();
+  const rec = loginFailures.get(key);
+  if (rec && now - rec.since > 15 * 60 * 1000) loginFailures.delete(key);
+  const cur = loginFailures.get(key);
+  if (cur && cur.count >= 10) {
+    return res.status(429).json({ error: 'Too many failed sign-in attempts. Try again in 15 minutes.' });
+  }
+  const noteFailure = () => {
+    const r = loginFailures.get(key) || { count: 0, since: now };
+    r.count++;
+    loginFailures.set(key, r);
+  };
+
   const user = db.getUserByUsername(username);
   if (!user) {
+    noteFailure();
     return res.status(401).json({ error: 'Account not found. Please check your credentials.' });
   }
 
@@ -59,12 +102,11 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(403).json({ error: 'This account has been deactivated by the administrator.' });
   }
 
-  const hash = db.hashPassword(password);
-  const isMatch = (user.password_hash === hash);
-
-  if (!isMatch) {
+  if (!db.passwordMatches(password, user.password_hash)) {
+    noteFailure();
     return res.status(401).json({ error: 'Incorrect password. Please try again.' });
   }
+  loginFailures.delete(key);
 
   const token = db.createSession(user.id);
   res.json({
@@ -95,7 +137,7 @@ function checkCurrentUserPassword(req, password) {
   if (rec.count >= 10) return { status: 429, error: 'Too many wrong passwords. Try again in 15 minutes.' };
   if (!password) return { status: 400, error: 'Password is required.' };
   const full = db.getUserByUsername(req.user.username);
-  if (!full || full.password_hash !== db.hashPassword(password)) {
+  if (!full || !db.passwordMatches(password, full.password_hash)) {
     rec.count++;
     verifyAttempts.set(key, rec);
     return { status: 401, error: 'Incorrect password.' };
@@ -296,6 +338,11 @@ app.get('/api/balances', authMiddleware, (req, res) => {
   res.json({ balances });
 });
 
+// Current account balances as computed by the server (same rules as the screen)
+app.get('/api/balances/current', authMiddleware, (req, res) => {
+  res.json({ balances: db.allAccountBalances() });
+});
+
 // Update Opening Balances (Admin Only)
 app.put('/api/balances', authMiddleware, adminMiddleware, (req, res) => {
   const balances = req.body;
@@ -445,11 +492,42 @@ app.post('/api/loan-repayments', authMiddleware, adminMiddleware, (req, res) => 
 
 // Delete Loan Repayment (Admin only). Restores the loan's remaining amount and removes its transaction.
 app.delete('/api/loan-repayments/:id', authMiddleware, adminMiddleware, (req, res) => {
+  if (!db.getFeatures().feature_delete_repayment) {
+    return res.status(403).json({ error: 'Deleting repayments is switched off by the owner.', code: 'FEATURE_DISABLED' });
+  }
   try {
     const result = db.deleteLoanRepayment(req.params.id);
     res.json({ message: 'Repayment record removed.', ...result });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to delete repayment.');
+  }
+});
+
+// ==========================================
+// FEATURE SWITCHES (owner controls; default ON for small changes)
+// ==========================================
+app.get('/api/settings/features', authMiddleware, (req, res) => {
+  res.json({ features: db.getFeatures() });
+});
+
+app.put('/api/settings/features', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    const { key, enabled } = req.body || {};
+    res.json({ features: db.setFeature(key, !!enabled) });
+  } catch (err) {
+    sendLedgerError(res, err, 'Failed to update feature switch.');
+  }
+});
+
+// Full system reset (Admin only): confirmation + password + snapshot, then one atomic step
+app.post('/api/system/reset', authMiddleware, adminMiddleware, (req, res) => {
+  const snapshot = guardBulkDelete(req, res, 'prereset_all');
+  if (!snapshot) return;
+  try {
+    db.resetEverything();
+    res.json({ message: 'System reset to zero.', snapshot: path.basename(snapshot) });
+  } catch (err) {
+    sendLedgerError(res, err, 'Failed to reset the system.');
   }
 });
 
