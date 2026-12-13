@@ -10,6 +10,8 @@ if (!fs.existsSync(dataDir)) {
 
 const dbPath = path.join(dataDir, 'ordercenter.db');
 const db = new DatabaseSync(dbPath);
+// Serialize concurrent write transactions cleanly without SQLITE_BUSY races
+try { db.exec('PRAGMA busy_timeout = 5000;'); } catch (_) {}
 
 // Password hashing helper (SHA-256 with salt)
 function hashPassword(password) {
@@ -32,6 +34,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     username TEXT UNIQUE NOT NULL,
+    phone TEXT DEFAULT '',
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user',
     partner TEXT DEFAULT 'Staff',
@@ -108,6 +111,31 @@ db.exec(`
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS financial_audit_log (
+    id TEXT PRIMARY KEY,
+    action_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    tx_id TEXT,
+    reference_number TEXT DEFAULT '',
+    confirmed_account_id TEXT NOT NULL,
+    confirmed_to_account_id TEXT,
+    previous_form_account_id TEXT,
+    previous_form_to_account_id TEXT,
+    amount REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'IQD',
+    exchange_rate REAL,
+    amount_iqd REAL NOT NULL,
+    balance_before REAL,
+    balance_after REAL,
+    to_balance_before REAL,
+    to_balance_after REAL,
+    partner TEXT DEFAULT '',
+    notes TEXT DEFAULT '',
+    confirmed_by TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL,
+    idempotency_key TEXT
+  );
 `);
 
 // High-entropy collision-proof ID generator (prevents clashing saves from colliding)
@@ -121,6 +149,17 @@ function generateSecureId(prefix = 'REC') {
 try { db.exec("ALTER TABLE transactions ADD COLUMN currency TEXT DEFAULT 'IQD'"); } catch (e) {}
 try { db.exec("ALTER TABLE transactions ADD COLUMN exchange_rate REAL DEFAULT 1500"); } catch (e) {}
 try { db.exec("ALTER TABLE transactions ADD COLUMN amount_iqd REAL"); } catch (e) {}
+try { db.exec("ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''"); } catch (e) {}
+try { db.exec("ALTER TABLE loan_repayments ADD COLUMN idempotency_key TEXT"); } catch (e) {}
+try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_loan_rep_idempotency ON loan_repayments(idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''"); } catch (e) {}
+try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_financial_audit_idempotency ON financial_audit_log(idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''"); } catch (e) {}
+
+// Phone number normalization helper (no fixed length limit; must contain at least one digit)
+function formatPhoneNumber(input) {
+  const cleaned = String(input || '').trim().replace(/\s+/g, ' ');
+  if (!cleaned || !/\d/.test(cleaned)) return null;
+  return cleaned;
+}
 
 // Seed default users ONLY on initial installation when users table is completely empty
 // (Fixes E-C7: deleted accounts will never return on reboot with public passwords)
@@ -246,6 +285,50 @@ function accountBalance(accountId, excludeTxIds = []) {
   return bal;
 }
 
+const ACCOUNT_DISPLAY_NAMES = {
+  fib: 'FIB (First Iraqi Bank)',
+  cihan: 'Cihan Bank',
+  qi: 'Qi Card',
+  hyperpost: 'Hyper Post',
+  cash: 'Cash Safe'
+};
+
+// Strict insufficient balance guard: runs INSIDE atomic() (BEGIN IMMEDIATE write lock)
+// Guarantees Available Account Balance >= Transaction Amount for every outgoing movement.
+function assertSufficientFunds(accountId, requestedIQD, {
+  excludeTxIds = [],
+  originalAmount = null,
+  currency = 'IQD',
+  exchangeRate = null
+} = {}) {
+  const available = Math.round(Number(accountBalance(accountId, excludeTxIds)) || 0);
+  const requested = Math.round(Number(requestedIQD) || 0);
+  if (requested > available) {
+    const shortfall = Math.max(0, requested - available);
+    const accountName = ACCOUNT_DISPLAY_NAMES[accountId] || String(accountId || '').toUpperCase();
+    const curr = currency === 'USD' ? 'USD' : 'IQD';
+    const origPart = curr === 'USD' && originalAmount !== null
+      ? ` ($${Number(originalAmount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD @ 1 USD = ${Math.round(Number(exchangeRate) || 1500).toLocaleString('en-US')} IQD)`
+      : '';
+    throw new LedgerError(
+      `Insufficient Account Balance: ${accountName} has ${available.toLocaleString('en-US')} IQD available, requested ${requested.toLocaleString('en-US')} IQD${origPart} (Insufficient Funds: ${shortfall.toLocaleString('en-US')} IQD). Transaction Blocked.`,
+      400,
+      {
+        code: 'INSUFFICIENT_BALANCE',
+        accountId,
+        accountName,
+        availableBalance: available,
+        requestedAmount: requested,
+        shortfall,
+        originalAmount: originalAmount !== null ? Number(originalAmount) : requested,
+        currency: curr,
+        exchangeRate: Number(exchangeRate) > 0 ? Number(exchangeRate) : null
+      }
+    );
+  }
+  return available;
+}
+
 // Feature switches stored in system_settings ('1' = on, '0' = off). Missing = default.
 const FEATURE_DEFAULTS = { feature_delete_repayment: true };
 function getFeatures() {
@@ -272,15 +355,18 @@ function findTxLink(txId) {
 }
 
 function mapTxRow(t) {
+  const currency = t.currency === 'USD' ? 'USD' : 'IQD';
+  const storedRate = Number(t.exchange_rate) > 0 ? Number(t.exchange_rate) : null;
+  const effectiveUsdRate = storedRate || (t.amount > 0 && t.amount_iqd > 0 ? Number(t.amount_iqd) / Number(t.amount) : 1500);
   return {
     id: t.id,
     type: t.type,
     accountId: t.account_id,
     toAccountId: t.to_account_id,
     amount: t.amount,
-    currency: t.currency || 'IQD',
-    exchangeRate: t.exchange_rate || 1500,
-    amountIQD: t.amount_iqd !== null && t.amount_iqd !== undefined ? t.amount_iqd : (t.currency === 'USD' ? (Number(t.amount) * (t.exchange_rate || 1500)) : Number(t.amount)),
+    currency,
+    exchangeRate: currency === 'USD' ? effectiveUsdRate : storedRate,
+    amountIQD: t.amount_iqd !== null && t.amount_iqd !== undefined ? t.amount_iqd : (currency === 'USD' ? (Number(t.amount) * effectiveUsdRate) : Number(t.amount)),
     category: t.category,
     partner: t.partner,
     notes: t.notes,
@@ -358,21 +444,155 @@ function loanTxMissing(loan) {
 
 const LOAN_LINK_MSG = 'This transaction belongs to a loan. Edit or delete the loan (or its repayment) instead.';
 
+// Canonical Partner Identity & Financial Accounting (Sarwar & Wazham)
+// Source of truth shared by backend API and frontend screens:
+//   - Income Brought = Historical qualifying partner income contributions (NEVER reduced by loans or Pay Back repayments)
+//   - Active Loan    = Sum of outstanding personal partner loans (direction = 'given', borrower = partner) minus valid repayments
+//   - Net Due        = Income Brought - Active Loan (may be negative; never clamped to zero)
+function resolvePartnerKey(name) {
+  if (!name) return null;
+  const s = String(name).trim().toLowerCase();
+  if (s === 'sarwar' || s === 'سەروەر') return 'Sarwar';
+  if (s === 'wazham' || s === 'واژام') return 'Wazham';
+  return null;
+}
+
+function resolveLoanBorrowerPartnerKey(loan) {
+  if (!loan) return null;
+  const person = String(loan.personName !== undefined ? loan.personName : (loan.person_name || '')).trim();
+  if (person) {
+    // Explicit party identity present: only counts as a partner loan if the party itself is Sarwar or Wazham
+    return resolvePartnerKey(person);
+  }
+  // Legacy fallback only when person_name was left completely empty
+  return resolvePartnerKey(loan.partner);
+}
+
+function getPartnerAccounting() {
+  const txs = db.prepare('SELECT * FROM transactions').all();
+  const loans = db.prepare('SELECT * FROM loans').all();
+  const reps = db.prepare('SELECT * FROM loan_repayments').all();
+
+  const linkedLoanTxIds = new Set(loans.map(l => l.tx_id).filter(Boolean));
+  const linkedRepTxIds = new Set(reps.map(r => r.tx_id).filter(Boolean));
+  const loanOnlyCats = new Set(['company loan (taken)', 'company loan (given)', 'partner loan repayment', 'company loan repayment']);
+
+  // 1. Historical Income Brought (qualifying non-loan partner income contributions only)
+  const incomeBrought = { Sarwar: 0, Wazham: 0 };
+  for (const t of txs) {
+    if (t.type !== 'income') continue;
+    const cat = String(t.category || '').trim().toLowerCase();
+    const isLoanOrRepaymentTx =
+      linkedLoanTxIds.has(t.id) ||
+      linkedRepTxIds.has(t.id) ||
+      loanOnlyCats.has(cat) ||
+      cat.includes('loan') ||
+      cat.includes('advance') ||
+      cat.includes('قەرز');
+    if (isLoanOrRepaymentTx) continue;
+    const pKey = resolvePartnerKey(t.partner);
+    if (pKey) {
+      incomeBrought[pKey] += rowAmountIQD(t);
+    }
+  }
+
+  // 2. Active Loan (personal loans given TO Sarwar/Wazham minus valid deduplicated repayments)
+  const repsByLoanId = new Map();
+  const seenRepIds = new Set();
+  for (const r of reps) {
+    if (!r.loan_id || seenRepIds.has(r.id)) continue;
+    seenRepIds.add(r.id);
+    if (!repsByLoanId.has(r.loan_id)) repsByLoanId.set(r.loan_id, []);
+    repsByLoanId.get(r.loan_id).push(r);
+  }
+
+  const activeLoan = { Sarwar: 0, Wazham: 0 };
+  const totalBorrowedByPartner = { Sarwar: 0, Wazham: 0 };
+  const totalRepaidByPartner = { Sarwar: 0, Wazham: 0 };
+  const partnerLoansTakenHistorical = { Sarwar: 0, Wazham: 0 };
+
+  for (const l of loans) {
+    const partyKey = resolveLoanBorrowerPartnerKey(l);
+    if (!partyKey) continue;
+
+    const currency = l.currency || 'IQD';
+    const rate = Number(l.exchange_rate) || 1500;
+    const principalNative = roundMoney(l.amount, currency) || 0;
+    const principalIQD = computeAmountIQD(principalNative, currency, rate);
+
+    if (l.direction === 'borrowed') {
+      // Historical "Company Takes Loan" from Sarwar/Wazham: always uses ORIGINAL principal (never reduced on Pay Back!)
+      partnerLoansTakenHistorical[partyKey] += principalIQD;
+      continue;
+    }
+
+    if (l.direction !== 'given') continue;
+
+    const loanReps = repsByLoanId.get(l.id) || [];
+    const repaidNative = roundMoney(
+      loanReps.reduce((sum, r) => sum + (Number(r.amount) > 0 ? Number(r.amount) : 0), 0),
+      currency
+    ) || 0;
+
+    let outstandingNative;
+    if (loanReps.length > 0) {
+      outstandingNative = roundMoney(Math.max(0, principalNative - repaidNative), currency);
+    } else {
+      outstandingNative = l.status === 'paid' ? 0 : roundMoney(Math.max(0, Number(l.remaining_amount ?? principalNative)), currency);
+    }
+    if (!(outstandingNative >= CLOSE_TOLERANCE)) outstandingNative = 0;
+
+    totalBorrowedByPartner[partyKey] += principalIQD;
+    totalRepaidByPartner[partyKey] += computeAmountIQD(Math.min(principalNative, repaidNative), currency, rate);
+    activeLoan[partyKey] += computeAmountIQD(outstandingNative, currency, rate);
+  }
+
+  // Historical Income Brought = Non-loan partner income + Original historical principal of "Company Takes Loan" from partner
+  const totalIncomeBrought = {
+    Sarwar: incomeBrought.Sarwar + partnerLoansTakenHistorical.Sarwar,
+    Wazham: incomeBrought.Wazham + partnerLoansTakenHistorical.Wazham
+  };
+
+  // 3. Net Due to Partner = Income Brought - Active Loan (negative allowed, never clamped to 0)
+  return {
+    Sarwar: {
+      incomeBrought: totalIncomeBrought.Sarwar,
+      activeLoan: activeLoan.Sarwar,
+      totalBorrowed: totalBorrowedByPartner.Sarwar,
+      totalRepaid: totalRepaidByPartner.Sarwar,
+      netDue: totalIncomeBrought.Sarwar - activeLoan.Sarwar
+    },
+    Wazham: {
+      incomeBrought: totalIncomeBrought.Wazham,
+      activeLoan: activeLoan.Wazham,
+      totalBorrowed: totalBorrowedByPartner.Wazham,
+      totalRepaid: totalRepaidByPartner.Wazham,
+      netDue: totalIncomeBrought.Wazham - activeLoan.Wazham
+    }
+  };
+}
+
 // DB Operations
 module.exports = {
   LedgerError,
   VALID_ACCOUNTS,
   roundMoney,
   computeAmountIQD,
+  resolvePartnerKey,
+  resolveLoanBorrowerPartnerKey,
+  getPartnerAccounting,
   atomic,
   accountBalance,
   allAccountBalances,
+  assertSufficientFunds,
+  ACCOUNT_DISPLAY_NAMES,
   findTxLink,
   getFeatures,
   setFeature,
   db,
   hashPassword,
   passwordMatches,
+  formatPhoneNumber,
 
   // User Management
   getUserByUsername: (identifier) => {
@@ -381,28 +601,41 @@ module.exports = {
   },
 
   getUserById: (id) => {
-    return db.prepare('SELECT id, name, username, role, partner, active, created_at FROM users WHERE id = ?').get(id);
+    const u = db.prepare('SELECT id, name, username, phone, role, partner, active, created_at FROM users WHERE id = ?').get(id);
+    if (!u) return null;
+    return { ...u, phone: u.phone || '' };
   },
 
   getAllUsers: () => {
-    return db.prepare('SELECT id, name, username, role, partner, active, created_at FROM users ORDER BY created_at ASC').all().map(u => ({
+    return db.prepare('SELECT id, name, username, phone, role, partner, active, created_at FROM users ORDER BY created_at ASC').all().map(u => ({
       ...u,
+      phone: u.phone || '',
       createdAt: u.created_at || new Date().toISOString().split('T')[0]
     }));
   },
 
-  createUser: ({ name, username, password, role, partner }) => {
+  createUser: ({ name, username, phone, password, role, partner }) => {
     const id = generateSecureId('usr');
     const createdAt = new Date().toISOString().split('T')[0];
     const passwordHash = hashPassword(password);
     const assignedRole = (role === 'admin') ? 'admin' : 'user';
+    const formattedPhone = formatPhoneNumber(phone) || '';
 
     db.prepare(`
-      INSERT INTO users (id, name, username, password_hash, role, partner, active, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-    `).run(id, name.trim(), username.trim().toLowerCase(), passwordHash, assignedRole, partner || 'Staff', createdAt);
+      INSERT INTO users (id, name, username, phone, password_hash, role, partner, active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(id, name.trim(), username.trim().toLowerCase(), formattedPhone, passwordHash, assignedRole, partner || 'Staff', createdAt);
 
-    return { id, name: name.trim(), username: username.trim().toLowerCase(), role: assignedRole, partner: partner || 'Staff', active: 1, created_at: createdAt, createdAt };
+    return { id, name: name.trim(), username: username.trim().toLowerCase(), phone: formattedPhone, role: assignedRole, partner: partner || 'Staff', active: 1, created_at: createdAt, createdAt };
+  },
+
+  updateUserPhone: (id, phone) => {
+    const formattedPhone = formatPhoneNumber(phone);
+    if (!formattedPhone) {
+      throw new Error('Please enter a valid phone number.');
+    }
+    db.prepare('UPDATE users SET phone = ? WHERE id = ?').run(formattedPhone, id);
+    return formattedPhone;
   },
 
   updateUserStatus: (id, active) => {
@@ -441,7 +674,7 @@ module.exports = {
       return null;
     }
     return db.prepare(`
-      SELECT u.id, u.name, u.username, u.role, u.partner, u.active 
+      SELECT u.id, u.name, u.username, u.phone, u.role, u.partner, u.active 
       FROM users u 
       WHERE u.id = ? AND u.active = 1
     `).get(session.user_id);
@@ -454,23 +687,7 @@ module.exports = {
 
   // Transactions
   getAllTransactions: () => {
-    return db.prepare('SELECT * FROM transactions ORDER BY date DESC, created_at DESC').all().map(t => ({
-      id: t.id,
-      type: t.type,
-      accountId: t.account_id,
-      toAccountId: t.to_account_id,
-      amount: t.amount,
-      currency: t.currency || 'IQD',
-      exchangeRate: t.exchange_rate || 1500,
-      amountIQD: t.amount_iqd !== null && t.amount_iqd !== undefined ? t.amount_iqd : (t.currency === 'USD' ? (Number(t.amount) * (t.exchange_rate || 1500)) : Number(t.amount)),
-      category: t.category,
-      partner: t.partner,
-      notes: t.notes,
-      refNumber: t.ref_number,
-      date: t.date,
-      createdAt: t.created_at,
-      createdBy: t.created_by
-    }));
+    return db.prepare('SELECT * FROM transactions ORDER BY date DESC, created_at DESC').all().map(mapTxRow);
   },
 
   // Low-level insert of an already-normalised transaction (no auto-booking)
@@ -493,11 +710,12 @@ module.exports = {
 
   createTransaction: (tx, createdBy) => atomic(() => {
     const n = normaliseTx(tx || {});
-    if (n.type === 'transfer') {
-      const available = accountBalance(n.accountId);
-      if (n.amountIQD > available) {
-        throw new LedgerError("Can't be transferred because there is not enough money to transfer in cash or in the cards.");
-      }
+    if (n.type === 'expense' || n.type === 'withdrawal' || n.type === 'transfer') {
+      assertSufficientFunds(n.accountId, n.amountIQD, {
+        originalAmount: n.amount,
+        currency: n.currency,
+        exchangeRate: n.exchangeRate
+      });
     }
     const created = module.exports._insertTxRow(n, createdBy);
 
@@ -525,11 +743,13 @@ module.exports = {
     const merged = { ...mapTxRow(row) };
     Object.keys(tx || {}).forEach(k => { if (tx[k] !== undefined && k !== 'id' && k !== 'amountIQD' && k !== 'createdAt' && k !== 'createdBy') merged[k] = tx[k]; });
     const n = normaliseTx(merged);
-    if (n.type === 'transfer') {
-      const available = accountBalance(n.accountId, [id]);
-      if (n.amountIQD > available) {
-        throw new LedgerError("Can't be transferred because there is not enough money to transfer in cash or in the cards.");
-      }
+    if (n.type === 'expense' || n.type === 'withdrawal' || n.type === 'transfer') {
+      assertSufficientFunds(n.accountId, n.amountIQD, {
+        excludeTxIds: [id],
+        originalAmount: n.amount,
+        currency: n.currency,
+        exchangeRate: n.exchangeRate
+      });
     }
     db.prepare(`
       UPDATE transactions
@@ -605,7 +825,7 @@ module.exports = {
   },
 
   // Legacy loan-only insert (kept for old callers that send their own txId)
-  createLoan: (loan) => {
+  createLoan: (loan) => atomic(() => {
     const txId = loan.txId || loan.tx_id || null;
     if (txId) {
       const existing = db.prepare('SELECT * FROM loans WHERE tx_id = ?').get(txId);
@@ -622,15 +842,23 @@ module.exports = {
     const rem = roundMoney(loan.remainingAmount !== undefined ? loan.remainingAmount : amount, currency) || 0;
     const st = rem < CLOSE_TOLERANCE ? 'paid' : 'active';
     const direction = (loan.direction === 'given') ? 'given' : 'borrowed';
+    const accountId = loan.accountId || loan.account_id || 'fib';
+    if (direction === 'given') {
+      assertSufficientFunds(accountId, computeAmountIQD(amount, currency, rate), {
+        originalAmount: amount,
+        currency,
+        exchangeRate: rate
+      });
+    }
     db.prepare(`
       INSERT INTO loans (id, direction, partner, person_name, amount, currency, exchange_rate, account_id, remaining_amount, status, date, notes, tx_id, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id, direction, loan.partner || 'Staff', (loan.personName || loan.person_name || '').trim(), amount, currency, rate,
-      loan.accountId || loan.account_id || 'fib', rem, st, loan.date || new Date().toISOString(), loan.notes || '', txId, createdAt
+      accountId, rem, st, loan.date || new Date().toISOString(), loan.notes || '', txId, createdAt
     );
     return mapLoanRow(db.prepare('SELECT * FROM loans WHERE id = ?').get(id));
-  },
+  }),
 
   // Creates the loan AND its ledger transaction in one SQLite transaction.
   createLoanWithTransaction: (loan, createdBy) => atomic(() => {
@@ -644,10 +872,11 @@ module.exports = {
     const rate = Number(loan.exchangeRate) > 0 ? Number(loan.exchangeRate) : currentRate();
     const reqIQD = computeAmountIQD(amount, currency, rate);
     if (direction === 'given') {
-      const available = accountBalance(accountId);
-      if (reqIQD > available) {
-        throw new LedgerError(`Not enough money in ${accountId.toUpperCase()} card/cash (Available: IQD ${Math.round(available).toLocaleString()}, Requested: IQD ${Math.round(reqIQD).toLocaleString()}). Wazham or Sarwar cannot ask for this loan.`);
-      }
+      assertSufficientFunds(accountId, reqIQD, {
+        originalAmount: amount,
+        currency,
+        exchangeRate: rate
+      });
     }
     const date = loan.date || new Date().toISOString();
     const notes = loan.notes || '';
@@ -702,15 +931,12 @@ module.exports = {
     }
     const newIQD = computeAmountIQD(amount, currency, rate);
     if (direction === 'given') {
-      const oldIQD = linkedTx ? rowAmountIQD(linkedTx) : 0;
-      const unchangedOrSmaller = existing.direction === 'given' && existing.account_id === accountId && newIQD <= oldIQD;
-      if (!unchangedOrSmaller) {
-        // Add back this loan's own withdrawal before checking the account
-        const available = accountBalance(accountId, linkedTx ? [linkedTx.id] : []);
-        if (newIQD > available) {
-          throw new LedgerError(`Not enough money in ${accountId.toUpperCase()} card/cash (Available: IQD ${Math.round(available).toLocaleString()}, Requested: IQD ${Math.round(newIQD).toLocaleString()}).`);
-        }
-      }
+      assertSufficientFunds(accountId, newIQD, {
+        excludeTxIds: linkedTx ? [linkedTx.id] : [],
+        originalAmount: amount,
+        currency,
+        exchangeRate: rate
+      });
     }
 
     const partner = pick('partner', existing.partner);
@@ -778,18 +1004,54 @@ module.exports = {
     }));
   },
 
-  // Reads remaining, validates, inserts repayment + its transaction and decrements the loan, all atomically.
+  // Reads remaining, validates, inserts repayment + its transaction and decrements the loan, all atomically & idempotently.
   createLoanRepayment: (rep, createdBy) => atomic(() => {
     const loan = db.prepare('SELECT * FROM loans WHERE id = ?').get(rep.loanId);
     if (!loan) throw new LedgerError('Loan not found.', 404);
     const currency = loan.currency || 'IQD';
+    if (!VALID_ACCOUNTS.includes(rep.accountId)) throw new LedgerError('Invalid account specified.');
+    let amount = roundMoney(rep.amount, currency);
+    if (!Number.isFinite(amount) || amount <= 0) throw new LedgerError('Repayment amount must be greater than 0.');
+
+    const date = rep.date || new Date().toISOString();
+    const notes = rep.notes || '';
+    const idempotencyKey = rep.idempotencyKey ? String(rep.idempotencyKey).trim() : '';
+
+    // 1. Idempotency check by explicit key (prevents duplicate repayments on double-click / retry)
+    if (idempotencyKey) {
+      const existingByKey = db.prepare('SELECT * FROM loan_repayments WHERE idempotency_key = ?').get(idempotencyKey);
+      if (existingByKey) {
+        const existingTx = existingByKey.tx_id ? db.prepare('SELECT * FROM transactions WHERE id = ?').get(existingByKey.tx_id) : null;
+        return {
+          repayment: mapRepRow(existingByKey),
+          transaction: existingTx ? mapTxRow(existingTx) : null,
+          loan: mapLoanRow(loan),
+          duplicate: true
+        };
+      }
+    }
+
+    // 2. Fallback rapid-duplicate protection when identical repayment request arrives twice within 15 seconds
+    const recentCutoff = new Date(Date.now() - 15000).toISOString();
+    const recentDuplicate = db.prepare(`
+      SELECT * FROM loan_repayments
+      WHERE loan_id = ? AND amount = ? AND account_id = ? AND date = ? AND COALESCE(notes, '') = ? AND created_at >= ?
+      ORDER BY created_at DESC LIMIT 1
+    `).get(loan.id, amount, rep.accountId, date, notes, recentCutoff);
+    if (recentDuplicate && (!idempotencyKey || !recentDuplicate.idempotency_key || recentDuplicate.idempotency_key === idempotencyKey)) {
+      const existingTx = recentDuplicate.tx_id ? db.prepare('SELECT * FROM transactions WHERE id = ?').get(recentDuplicate.tx_id) : null;
+      return {
+        repayment: mapRepRow(recentDuplicate),
+        transaction: existingTx ? mapTxRow(existingTx) : null,
+        loan: mapLoanRow(loan),
+        duplicate: true
+      };
+    }
+
     const remaining = Number(loan.remaining_amount) || 0;
     if (loan.status === 'paid' || remaining < CLOSE_TOLERANCE) {
       throw new LedgerError('This loan is already fully settled.', 409);
     }
-    if (!VALID_ACCOUNTS.includes(rep.accountId)) throw new LedgerError('Invalid account specified.');
-    let amount = roundMoney(rep.amount, currency);
-    if (!Number.isFinite(amount) || amount <= 0) throw new LedgerError('Repayment amount must be greater than 0.');
     if (amount - remaining > CLOSE_TOLERANCE) {
       throw new LedgerError(`Repayment cannot exceed the remaining loan balance (${roundMoney(remaining, currency)} ${currency}).`, 409);
     }
@@ -801,8 +1063,14 @@ module.exports = {
     const rate = Number(loan.exchange_rate) || currentRate();
     const amountIQD = computeAmountIQD(amount, currency, rate);
     const isBorrowed = loan.direction === 'borrowed';
-    const date = rep.date || new Date().toISOString();
-    const notes = rep.notes || '';
+    if (isBorrowed) {
+      // Company is paying money out of rep.accountId to repay a borrowed loan — enforce strict sufficient balance!
+      assertSufficientFunds(rep.accountId, amountIQD, {
+        originalAmount: amount,
+        currency,
+        exchangeRate: rate
+      });
+    }
     const transaction = module.exports._insertTxRow({
       type: isBorrowed ? 'expense' : 'income',
       accountId: rep.accountId, toAccountId: null, amount, currency, exchangeRate: rate, amountIQD,
@@ -813,15 +1081,16 @@ module.exports = {
     let id = rep.id;
     if (!id || String(id).length < 10 || db.prepare('SELECT id FROM loan_repayments WHERE id = ?').get(id)) id = generateSecureId('REP');
     db.prepare(`
-      INSERT INTO loan_repayments (id, loan_id, person_name, partner, amount, currency, exchange_rate, amount_iqd, account_id, date, notes, tx_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, loan.id, loan.person_name, loan.partner, amount, currency, rate, amountIQD, rep.accountId, date, notes, transaction.id, new Date().toISOString());
+      INSERT INTO loan_repayments (id, loan_id, person_name, partner, amount, currency, exchange_rate, amount_iqd, account_id, date, notes, tx_id, created_at, idempotency_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, loan.id, loan.person_name, loan.partner, amount, currency, rate, amountIQD, rep.accountId, date, notes, transaction.id, new Date().toISOString(), idempotencyKey || null);
     db.prepare('UPDATE loans SET remaining_amount = ?, status = ? WHERE id = ?').run(newRemaining, status, loan.id);
 
     return {
       repayment: mapRepRow(db.prepare('SELECT * FROM loan_repayments WHERE id = ?').get(id)),
       transaction,
-      loan: mapLoanRow(db.prepare('SELECT * FROM loans WHERE id = ?').get(loan.id))
+      loan: mapLoanRow(db.prepare('SELECT * FROM loans WHERE id = ?').get(loan.id)),
+      duplicate: false
     };
   }),
 
@@ -894,7 +1163,7 @@ module.exports = {
     const openingBalances = module.exports.getOpeningBalances();
     const loans = module.exports.getAllLoans();
     const loanRepayments = module.exports.getAllLoanRepayments();
-    const users = db.prepare('SELECT id, name, username, role, partner, active, created_at FROM users').all();
+    const users = db.prepare('SELECT id, name, username, phone, role, partner, active, created_at FROM users').all();
     const exchangeRate = module.exports.getExchangeRate();
     const categoriesRow = db.prepare("SELECT value FROM system_settings WHERE key = 'categories'").get();
     let categories = null;
@@ -1080,17 +1349,18 @@ module.exports = {
       //    (only name/partner are refreshed). Missing users are created DISABLED with a random,
       //    unusable password; an admin must reset their password and activate them.
       if (Array.isArray(data.users) && data.users.length > 0) {
-        const updateUserStmt = db.prepare('UPDATE users SET name = ?, partner = ? WHERE LOWER(username) = ?');
+        const updateUserStmt = db.prepare("UPDATE users SET name = ?, partner = ?, phone = CASE WHEN ? <> '' THEN ? ELSE phone END WHERE LOWER(username) = ?");
         const insertUserStmt = db.prepare(`
-          INSERT INTO users (id, name, username, password_hash, role, partner, active, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+          INSERT INTO users (id, name, username, phone, password_hash, role, partner, active, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
         `);
         data.users.forEach(u => {
           const uname = (u.username || '').trim().toLowerCase();
           if (!uname) return;
+          const restoredPhone = formatPhoneNumber(u.phone) || '';
           const existing = db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').get(uname);
           if (existing) {
-            updateUserStmt.run(u.name || uname, u.partner || 'Staff', uname);
+            updateUserStmt.run(u.name || uname, u.partner || 'Staff', restoredPhone, restoredPhone, uname);
           } else {
             let newId = u.id || generateSecureId('usr');
             if (db.prepare('SELECT id FROM users WHERE id = ?').get(newId)) newId = generateSecureId('usr');
@@ -1099,6 +1369,7 @@ module.exports = {
               newId,
               u.name || uname,
               uname,
+              restoredPhone,
               unusableHash,
               u.role === 'admin' ? 'admin' : 'user',
               u.partner || 'Staff',
@@ -1130,5 +1401,61 @@ module.exports = {
       db.exec('ROLLBACK');
       throw err;
     }
+  },
+
+  // Account Reconfirmation & Financial Audit Trail
+  findAuditByIdempotencyKey: (key) => {
+    const k = String(key || '').trim();
+    if (!k) return null;
+    return db.prepare('SELECT * FROM financial_audit_log WHERE idempotency_key = ?').get(k) || null;
+  },
+
+  recordConfirmationAudit: (entry = {}) => {
+    const id = generateSecureId('AUD');
+    const confirmedAt = entry.confirmedAt || new Date().toISOString();
+    const idempotencyKey = entry.idempotencyKey ? String(entry.idempotencyKey).trim() : null;
+    try {
+      db.prepare(`
+        INSERT INTO financial_audit_log (
+          id, action_type, entity_id, tx_id, reference_number,
+          confirmed_account_id, confirmed_to_account_id,
+          previous_form_account_id, previous_form_to_account_id,
+          amount, currency, exchange_rate, amount_iqd,
+          balance_before, balance_after, to_balance_before, to_balance_after,
+          partner, notes, confirmed_by, confirmed_at, idempotency_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        String(entry.actionType || 'transaction'),
+        String(entry.entityId || ''),
+        entry.txId || null,
+        String(entry.referenceNumber || ''),
+        String(entry.confirmedAccountId || ''),
+        entry.confirmedToAccountId || null,
+        entry.previousFormAccountId || null,
+        entry.previousFormToAccountId || null,
+        Number(entry.amount) || 0,
+        entry.currency === 'USD' ? 'USD' : 'IQD',
+        Number(entry.exchangeRate) > 0 ? Number(entry.exchangeRate) : null,
+        Number(entry.amountIQD) || 0,
+        entry.balanceBefore !== undefined ? Number(entry.balanceBefore) : null,
+        entry.balanceAfter !== undefined ? Number(entry.balanceAfter) : null,
+        entry.toBalanceBefore !== undefined ? Number(entry.toBalanceBefore) : null,
+        entry.toBalanceAfter !== undefined ? Number(entry.toBalanceAfter) : null,
+        String(entry.partner || ''),
+        String(entry.notes || ''),
+        String(entry.confirmedBy || 'Admin'),
+        confirmedAt,
+        idempotencyKey || null
+      );
+    } catch (err) {
+      console.warn('[AUDIT] Could not write confirmation audit row:', err.message);
+    }
+    return id;
+  },
+
+  getConfirmationAuditLogs: (limit = 100) => {
+    const lim = Math.min(500, Math.max(1, Number(limit) || 100));
+    return db.prepare('SELECT * FROM financial_audit_log ORDER BY confirmed_at DESC LIMIT ?').all(lim);
   }
 };

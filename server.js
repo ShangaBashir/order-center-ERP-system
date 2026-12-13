@@ -3,6 +3,87 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const db = require('./db');
+const { createWhatsAppService } = require('./whatsapp');
+const { buildAccountStatement, renderStatementPdf } = require('./statements');
+const wa = createWhatsAppService(db);
+
+function readTxSnapshot(id) {
+  const t = db.db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
+  if (!t) return null;
+  return {
+    id: t.id,
+    type: t.type,
+    accountId: t.account_id,
+    toAccountId: t.to_account_id,
+    amount: t.amount,
+    currency: t.currency || 'IQD',
+    exchangeRate: t.exchange_rate || 1500,
+    amountIQD: t.amount_iqd,
+    category: t.category,
+    partner: t.partner,
+    notes: t.notes,
+    refNumber: t.ref_number,
+    date: t.date,
+    createdAt: t.created_at,
+    createdBy: t.created_by
+  };
+}
+
+function readLoanSnapshot(id) {
+  const l = db.db.prepare('SELECT * FROM loans WHERE id = ?').get(id);
+  if (!l) return null;
+  return {
+    id: l.id,
+    direction: l.direction,
+    partner: l.partner,
+    personName: l.person_name,
+    amount: l.amount,
+    currency: l.currency || 'IQD',
+    exchangeRate: l.exchange_rate || 1500,
+    accountId: l.account_id,
+    remainingAmount: l.remaining_amount,
+    status: l.status || 'active',
+    date: l.date,
+    notes: l.notes,
+    txId: l.tx_id,
+    createdAt: l.created_at
+  };
+}
+
+function readRepSnapshot(id) {
+  const r = db.db.prepare('SELECT * FROM loan_repayments WHERE id = ?').get(id);
+  if (!r) return null;
+  return {
+    id: r.id,
+    loanId: r.loan_id,
+    personName: r.person_name,
+    partner: r.partner,
+    amount: r.amount,
+    currency: r.currency || 'IQD',
+    exchangeRate: r.exchange_rate || 1500,
+    amountIQD: r.amount_iqd,
+    accountId: r.account_id,
+    date: r.date,
+    notes: r.notes,
+    txId: r.tx_id,
+    createdAt: r.created_at
+  };
+}
+
+function sumBalances(b) {
+  return Object.values(b || {}).reduce((acc, v) => acc + (Number(v) || 0), 0);
+}
+
+function fireWhatsApp(fn) {
+  try {
+    const p = fn();
+    if (p && typeof p.catch === 'function') {
+      p.catch(err => console.error('[WhatsApp Notify Error]:', err.message || err));
+    }
+  } catch (err) {
+    console.error('[WhatsApp Notify Error]:', err.message || err);
+  }
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -139,6 +220,7 @@ app.post('/api/auth/login', async (req, res) => {
       id: user.id,
       name: user.name,
       username: user.username,
+      phone: user.phone || '',
       role: user.role,
       partner: user.partner
     }
@@ -216,10 +298,15 @@ app.get('/api/users', authMiddleware, adminMiddleware, (req, res) => {
 
 // Add New User (Role can be 'user' or 'admin')
 app.post('/api/users', authMiddleware, adminMiddleware, (req, res) => {
-  const { name, username, password, role, partner } = req.body;
+  const { name, username, phone, password, role, partner } = req.body;
 
   if (!name || !password) {
     return res.status(400).json({ error: 'Full name and password are required.' });
+  }
+
+  const formattedPhone = db.formatPhoneNumber(phone);
+  if (!formattedPhone) {
+    return res.status(400).json({ error: 'Phone number is required.' });
   }
 
   const generatedUsername = (username || name).trim().toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -238,6 +325,7 @@ app.post('/api/users', authMiddleware, adminMiddleware, (req, res) => {
   const newUser = db.createUser({
     name: name.trim(),
     username: finalUsername,
+    phone: formattedPhone,
     password: password.trim(),
     role: assignedRole,
     partner: partner || 'Staff'
@@ -246,6 +334,28 @@ app.post('/api/users', authMiddleware, adminMiddleware, (req, res) => {
   res.status(201).json({
     message: `User ${newUser.name} created successfully as ${assignedRole.toUpperCase()}.`,
     user: newUser
+  });
+});
+
+// Update User Phone Number (applies to both Users and Admins)
+app.put('/api/users/:id/phone', authMiddleware, adminMiddleware, (req, res) => {
+  const { phone } = req.body || {};
+  const user = db.getUserById(req.params.id);
+
+  if (!user) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+
+  const formattedPhone = db.formatPhoneNumber(phone);
+  if (!formattedPhone) {
+    return res.status(400).json({ error: 'Please enter a valid phone number.' });
+  }
+
+  db.updateUserPhone(user.id, formattedPhone);
+  res.json({
+    message: `Phone number for ${user.name} updated successfully.`,
+    phone: formattedPhone,
+    user: { ...user, phone: formattedPhone }
   });
 });
 
@@ -305,6 +415,16 @@ function sendLedgerError(res, err, fallback) {
   const status = err && err.status ? err.status : 400;
   const body = { error: (err && err.message) || fallback };
   if (err && err.code) body.code = err.code;
+  if (err && err.code === 'INSUFFICIENT_BALANCE') {
+    body.accountId = err.accountId;
+    body.accountName = err.accountName;
+    body.availableBalance = err.availableBalance;
+    body.requestedAmount = err.requestedAmount;
+    body.shortfall = err.shortfall;
+    body.originalAmount = err.originalAmount;
+    body.currency = err.currency;
+    body.exchangeRate = err.exchangeRate;
+  }
   if (status >= 500) console.error('[Ledger Error]:', err);
   res.status(status).json(body);
 }
@@ -315,8 +435,49 @@ app.post('/api/transactions', authMiddleware, adminMiddleware, (req, res) => {
   if (!tx.type || !tx.accountId || tx.amount === undefined || tx.amount === null || tx.amount === '') {
     return res.status(400).json({ error: 'Missing required transaction fields.' });
   }
+  const idempotencyKey = String(tx.idempotencyKey || req.headers['x-idempotency-key'] || '').trim();
+  if (idempotencyKey) {
+    const existingAudit = db.findAuditByIdempotencyKey(idempotencyKey);
+    if (existingAudit && existingAudit.tx_id) {
+      const existingTx = readTxSnapshot(existingAudit.tx_id);
+      if (existingTx) {
+        return res.status(200).json({ message: 'Transaction already recorded.', transaction: existingTx, duplicate: true });
+      }
+    }
+  }
   try {
+    const beforeBalances = db.allAccountBalances();
     const created = db.createTransaction(tx, req.user.name);
+    const afterBalances = db.allAccountBalances();
+    db.recordConfirmationAudit({
+      actionType: created.type,
+      entityId: created.id,
+      txId: created.id,
+      referenceNumber: created.refNumber || created.id,
+      confirmedAccountId: created.accountId,
+      confirmedToAccountId: created.toAccountId || null,
+      previousFormAccountId: tx.previousFormAccountId || null,
+      previousFormToAccountId: tx.previousFormToAccountId || null,
+      amount: created.amount,
+      currency: created.currency,
+      exchangeRate: created.exchangeRate,
+      amountIQD: created.amountIQD,
+      balanceBefore: beforeBalances[created.accountId],
+      balanceAfter: afterBalances[created.accountId],
+      toBalanceBefore: created.toAccountId ? beforeBalances[created.toAccountId] : undefined,
+      toBalanceAfter: created.toAccountId ? afterBalances[created.toAccountId] : undefined,
+      partner: created.partner || '',
+      notes: created.notes || '',
+      confirmedBy: req.user.name,
+      idempotencyKey: idempotencyKey || null
+    });
+    fireWhatsApp(() => wa.notifyTransactionCreated({
+      tx: created,
+      beforeBalances,
+      afterBalances,
+      performedBy: req.user.name,
+      requestKey: idempotencyKey || undefined
+    }));
     res.status(201).json({ message: 'Transaction logged.', transaction: created });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to create transaction.');
@@ -326,7 +487,18 @@ app.post('/api/transactions', authMiddleware, adminMiddleware, (req, res) => {
 // Update Transaction (Admin only; amountIQD always recomputed on the server)
 app.put('/api/transactions/:id', authMiddleware, adminMiddleware, (req, res) => {
   try {
+    const oldTx = readTxSnapshot(req.params.id);
+    const beforeBalances = db.allAccountBalances();
     const updated = db.updateTransaction(req.params.id, req.body || {});
+    const afterBalances = db.allAccountBalances();
+    fireWhatsApp(() => wa.notifyTransactionUpdated({
+      oldTx,
+      newTx: updated,
+      beforeBalances,
+      afterBalances,
+      performedBy: req.user.name,
+      requestKey: req.headers['x-idempotency-key']
+    }));
     res.json({ message: 'Transaction updated.', transaction: updated });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to update transaction.');
@@ -336,7 +508,17 @@ app.put('/api/transactions/:id', authMiddleware, adminMiddleware, (req, res) => 
 // Delete Transaction (Admin only; loan/repayment transactions must be removed via the loan)
 app.delete('/api/transactions/:id', authMiddleware, adminMiddleware, (req, res) => {
   try {
+    const oldTx = readTxSnapshot(req.params.id);
+    const beforeBalances = db.allAccountBalances();
     db.deleteTransaction(req.params.id);
+    const afterBalances = db.allAccountBalances();
+    fireWhatsApp(() => wa.notifyTransactionDeleted({
+      oldTx,
+      beforeBalances,
+      afterBalances,
+      performedBy: req.user.name,
+      requestKey: req.headers['x-idempotency-key']
+    }));
     res.json({ message: 'Transaction removed.' });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to delete transaction.');
@@ -347,7 +529,20 @@ app.delete('/api/transactions/:id', authMiddleware, adminMiddleware, (req, res) 
 app.post('/api/transactions/clear-all', authMiddleware, adminMiddleware, (req, res) => {
   const snapshot = guardBulkDelete(req, res, 'preclear_transactions');
   if (!snapshot) return;
+  const beforeBalances = db.allAccountBalances();
   db.clearAllTransactions();
+  const afterBalances = db.allAccountBalances();
+  fireWhatsApp(() => wa.notifyOtherFinancialChange({
+    eventType: 'bulk_clear_transactions',
+    refId: path.basename(snapshot),
+    previousBalance: sumBalances(beforeBalances),
+    newBalance: sumBalances(afterBalances),
+    currency: 'IQD',
+    changeReason: 'All Transaction Records Cleared',
+    notes: `Safety snapshot: ${path.basename(snapshot)}`,
+    performedBy: req.user.name,
+    requestKey: req.headers['x-idempotency-key']
+  }));
   res.json({ message: 'All transaction records cleared.', snapshot: path.basename(snapshot) });
 });
 
@@ -366,10 +561,72 @@ app.get('/api/balances/current', authMiddleware, (req, res) => {
   res.json({ balances: db.allAccountBalances() });
 });
 
+// Canonical partner financial summary (Income Brought, Active Loan, Net Due)
+app.get('/api/partners/summary', authMiddleware, (req, res) => {
+  res.json({ partners: db.getPartnerAccounting() });
+});
+
+// ==========================================
+// ACCOUNT RUNNING BALANCE & PDF STATEMENT ROUTES
+// ==========================================
+
+// Authoritative per-account statement with chronological running balances & date-range opening/closing
+app.get('/api/accounts/:accountId/statement', authMiddleware, (req, res) => {
+  try {
+    const { from, to, sort } = req.query || {};
+    const statement = buildAccountStatement(db, req.params.accountId, {
+      fromDate: from || '',
+      toDate: to || '',
+      sort: sort === 'desc' ? 'desc' : 'asc'
+    });
+    res.json({ statement });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message || 'Failed to build account statement.' });
+  }
+});
+
+// Professional A4 Vector PDF account statement (uses the exact same calculation engine as JSON statement)
+app.get('/api/accounts/:accountId/statement/pdf', authMiddleware, async (req, res) => {
+  try {
+    const { from, to } = req.query || {};
+    const statement = buildAccountStatement(db, req.params.accountId, {
+      fromDate: from || '',
+      toDate: to || '',
+      sort: 'asc'
+    });
+    const pdfBuffer = await renderStatementPdf(statement, { generatedBy: req.user.name });
+    const safeAcc = String(statement.account.id).toUpperCase();
+    const fromPart = statement.period.fromDate || 'ALL';
+    const toPart = statement.period.toDate || statement.period.displayTo;
+    const filename = `OrderCenter_Statement_${safeAcc}_${fromPart}_to_${toPart}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', pdfBuffer.length);
+    res.send(pdfBuffer);
+  } catch (err) {
+    console.error('[PDF Statement Error]:', err);
+    res.status(err.status || 500).json({ error: err.message || 'Failed to generate PDF account statement.' });
+  }
+});
+
 // Update Opening Balances (Admin Only)
 app.put('/api/balances', authMiddleware, adminMiddleware, (req, res) => {
   const balances = req.body;
+  const oldOpening = db.getOpeningBalances();
+  const beforeBalances = db.allAccountBalances();
   db.setOpeningBalances(balances);
+  const newOpening = db.getOpeningBalances();
+  const afterBalances = db.allAccountBalances();
+  fireWhatsApp(() => wa.notifyOpeningBalancesChanged({
+    oldOpening,
+    newOpening,
+    beforeBalances,
+    afterBalances,
+    notes: balances && balances.notes ? balances.notes : '',
+    performedBy: req.user.name,
+    requestKey: req.headers['x-idempotency-key']
+  }));
   res.json({ message: 'Opening balances saved.', balances });
 });
 
@@ -383,7 +640,22 @@ app.put('/api/settings/exchange-rate', authMiddleware, adminMiddleware, (req, re
   if (!rate || rate <= 0) {
     return res.status(400).json({ error: 'Valid positive exchange rate is required.' });
   }
+  const oldRate = db.getExchangeRate();
   const updated = db.setExchangeRate(rate);
+  if (Number(oldRate) !== Number(updated)) {
+    fireWhatsApp(() => wa.notifyOtherFinancialChange({
+      eventType: 'exchange_rate_changed',
+      refId: 'EXCHANGE_RATE',
+      accountName: 'USD / IQD Exchange Rate',
+      previousBalance: oldRate,
+      newBalance: updated,
+      currency: 'IQD',
+      changeReason: `USD Exchange Rate Updated (1 USD = ${updated} IQD)`,
+      notes: req.body.notes || '',
+      performedBy: req.user.name,
+      requestKey: req.headers['x-idempotency-key']
+    }));
+  }
   res.json({ message: 'Exchange rate updated successfully across entire system.', exchangeRate: updated });
 });
 
@@ -392,7 +664,22 @@ app.post('/api/settings/exchange-rate', authMiddleware, adminMiddleware, (req, r
   if (!rate || rate <= 0) {
     return res.status(400).json({ error: 'Valid positive exchange rate is required.' });
   }
+  const oldRate = db.getExchangeRate();
   const updated = db.setExchangeRate(rate);
+  if (Number(oldRate) !== Number(updated)) {
+    fireWhatsApp(() => wa.notifyOtherFinancialChange({
+      eventType: 'exchange_rate_changed',
+      refId: 'EXCHANGE_RATE',
+      accountName: 'USD / IQD Exchange Rate',
+      previousBalance: oldRate,
+      newBalance: updated,
+      currency: 'IQD',
+      changeReason: `USD Exchange Rate Updated (1 USD = ${updated} IQD)`,
+      notes: req.body.notes || '',
+      performedBy: req.user.name,
+      requestKey: req.headers['x-idempotency-key']
+    }));
+  }
   res.json({ message: 'Exchange rate updated successfully across entire system.', exchangeRate: updated });
 });
 
@@ -429,27 +716,89 @@ app.post('/api/loans', authMiddleware, adminMiddleware, (req, res) => {
     }
   }
 
+  const idempotencyKey = String(loan.idempotencyKey || req.headers['x-idempotency-key'] || '').trim();
+  if (idempotencyKey) {
+    const existingAudit = db.findAuditByIdempotencyKey(idempotencyKey);
+    if (existingAudit && existingAudit.entity_id) {
+      const existingLoan = readLoanSnapshot(existingAudit.entity_id);
+      const existingTx = existingAudit.tx_id ? readTxSnapshot(existingAudit.tx_id) : null;
+      if (existingLoan) {
+        return res.status(200).json({ message: 'Loan record already logged.', loan: existingLoan, transaction: existingTx, duplicate: true });
+      }
+    }
+  }
+
   try {
+    const beforeBalances = db.allAccountBalances();
     if (loan.withTransaction) {
       const result = db.createLoanWithTransaction(loan, req.user.name);
+      const afterBalances = db.allAccountBalances();
+      const partnerSummary = db.getPartnerAccounting();
+      db.recordConfirmationAudit({
+        actionType: result.loan.direction === 'given' ? 'loan_given' : 'loan_borrowed',
+        entityId: result.loan.id,
+        txId: result.transaction ? result.transaction.id : null,
+        referenceNumber: (result.transaction && result.transaction.refNumber) || result.loan.id,
+        confirmedAccountId: result.loan.accountId,
+        previousFormAccountId: loan.previousFormAccountId || null,
+        amount: result.loan.amount,
+        currency: result.loan.currency,
+        exchangeRate: result.loan.exchangeRate,
+        amountIQD: result.transaction ? result.transaction.amountIQD : db.computeAmountIQD(result.loan.amount, result.loan.currency, result.loan.exchangeRate),
+        balanceBefore: beforeBalances[result.loan.accountId],
+        balanceAfter: afterBalances[result.loan.accountId],
+        partner: result.loan.personName || result.loan.partner || '',
+        notes: result.loan.notes || '',
+        confirmedBy: req.user.name,
+        idempotencyKey: idempotencyKey || null
+      });
+      fireWhatsApp(() => wa.notifyLoanEvent({
+        action: 'created',
+        loan: result.loan,
+        beforeBalances,
+        afterBalances,
+        partnerSummary,
+        performedBy: req.user.name,
+        requestKey: idempotencyKey || undefined
+      }));
       return res.status(201).json({ message: 'Loan record logged.', loan: result.loan, transaction: result.transaction });
     }
-    // Legacy path (loan record only). Same balance rule as before.
+    // Legacy path (loan record only). Atomic balance rule enforced inside db.createLoan.
     if (loan.direction === 'given') {
-      const rate = Number(loan.exchangeRate) || db.getExchangeRate();
-      const curr = loan.currency === 'USD' ? 'USD' : 'IQD';
-      const reqIQD = db.computeAmountIQD(loan.amount, curr, rate);
       const accountId = loan.accountId || 'fib';
       if (!db.VALID_ACCOUNTS.includes(accountId)) return res.status(400).json({ error: 'Invalid account specified.' });
-      const accBalance = db.accountBalance(accountId);
-      if (reqIQD > accBalance) {
-        return res.status(400).json({
-          error: `Not enough money in ${accountId.toUpperCase()} card/cash (Available: IQD ${Math.round(accBalance).toLocaleString()}, Requested: IQD ${Math.round(reqIQD).toLocaleString()}). Wazham or Sarwar cannot ask for this loan.`
-        });
-      }
     }
     if (!(Number(loan.amount) > 0)) return res.status(400).json({ error: 'Amount must be a number greater than 0.' });
     const created = db.createLoan(loan);
+    const afterBalances = db.allAccountBalances();
+    const partnerSummary = db.getPartnerAccounting();
+    db.recordConfirmationAudit({
+      actionType: created.direction === 'given' ? 'loan_given' : 'loan_borrowed',
+      entityId: created.id,
+      txId: created.txId || null,
+      referenceNumber: created.id,
+      confirmedAccountId: created.accountId,
+      previousFormAccountId: loan.previousFormAccountId || null,
+      amount: created.amount,
+      currency: created.currency,
+      exchangeRate: created.exchangeRate,
+      amountIQD: db.computeAmountIQD(created.amount, created.currency, created.exchangeRate),
+      balanceBefore: beforeBalances[created.accountId],
+      balanceAfter: afterBalances[created.accountId],
+      partner: created.personName || created.partner || '',
+      notes: created.notes || '',
+      confirmedBy: req.user.name,
+      idempotencyKey: idempotencyKey || null
+    });
+    fireWhatsApp(() => wa.notifyLoanEvent({
+      action: 'created',
+      loan: created,
+      beforeBalances,
+      afterBalances,
+      partnerSummary,
+      performedBy: req.user.name,
+      requestKey: idempotencyKey || undefined
+    }));
     res.status(201).json({ message: 'Loan record logged.', loan: created });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to create loan.');
@@ -459,7 +808,19 @@ app.post('/api/loans', authMiddleware, adminMiddleware, (req, res) => {
 // Update Loan (Admin only). Linked transaction is updated in the same SQLite transaction.
 app.put('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
   try {
+    const oldLoan = readLoanSnapshot(req.params.id);
+    const beforeBalances = db.allAccountBalances();
     const result = db.updateLoan(req.params.id, req.body || {});
+    const afterBalances = db.allAccountBalances();
+    fireWhatsApp(() => wa.notifyLoanEvent({
+      action: 'updated',
+      loan: result.loan,
+      oldLoan,
+      beforeBalances,
+      afterBalances,
+      performedBy: req.user.name,
+      requestKey: req.headers['x-idempotency-key']
+    }));
     res.json({ message: 'Loan record updated.', loan: result.loan, transaction: result.transaction });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to update loan.');
@@ -469,7 +830,18 @@ app.put('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
 // Delete Loan (Admin only). Removes its transaction, repayments and their transactions atomically.
 app.delete('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
   try {
+    const oldLoan = readLoanSnapshot(req.params.id);
+    const beforeBalances = db.allAccountBalances();
     const result = db.deleteLoan(req.params.id);
+    const afterBalances = db.allAccountBalances();
+    fireWhatsApp(() => wa.notifyLoanEvent({
+      action: 'deleted',
+      loan: oldLoan,
+      beforeBalances,
+      afterBalances,
+      performedBy: req.user.name,
+      requestKey: req.headers['x-idempotency-key']
+    }));
     res.json({ message: 'Loan record removed.', ...result });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to delete loan.');
@@ -480,8 +852,31 @@ app.delete('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
 app.post('/api/loans/clear-all', authMiddleware, adminMiddleware, (req, res) => {
   const snapshot = guardBulkDelete(req, res, 'preclear_loans');
   if (!snapshot) return;
+  const beforeBalances = db.allAccountBalances();
   db.clearAllLoans();
+  const afterBalances = db.allAccountBalances();
+  fireWhatsApp(() => wa.notifyOtherFinancialChange({
+    eventType: 'bulk_clear_loans',
+    refId: path.basename(snapshot),
+    previousBalance: sumBalances(beforeBalances),
+    newBalance: sumBalances(afterBalances),
+    currency: 'IQD',
+    changeReason: 'All Loan Records Cleared',
+    notes: `Safety snapshot: ${path.basename(snapshot)}`,
+    performedBy: req.user.name,
+    requestKey: req.headers['x-idempotency-key']
+  }));
   res.json({ message: 'All loan records cleared.', snapshot: path.basename(snapshot) });
+});
+
+// Audit Trail for Confirmed Financial Transactions (Admin Only)
+app.get('/api/audit/confirmations', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    const limit = Number(req.query.limit) || 100;
+    res.json({ logs: db.getConfirmationAuditLogs(limit) });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to fetch confirmation audit history.' });
+  }
 });
 
 // ==========================================
@@ -506,7 +901,44 @@ app.post('/api/loan-repayments', authMiddleware, adminMiddleware, (req, res) => 
     return res.status(409).json({ error: 'This page is out of date. Please reload the page and try again.' });
   }
   try {
-    const result = db.createLoanRepayment(rep, req.user.name);
+    const oldLoan = readLoanSnapshot(rep.loanId);
+    const beforeBalances = db.allAccountBalances();
+    const idempotencyKey = rep.idempotencyKey || req.headers['x-idempotency-key'] || '';
+    const result = db.createLoanRepayment({ ...rep, idempotencyKey }, req.user.name);
+    if (result.duplicate) {
+      return res.status(200).json({ message: 'Repayment already recorded.', ...result });
+    }
+    const afterBalances = db.allAccountBalances();
+    const partnerSummary = db.getPartnerAccounting();
+    db.recordConfirmationAudit({
+      actionType: 'loan_repayment',
+      entityId: result.repayment ? result.repayment.id : rep.loanId,
+      txId: result.transaction ? result.transaction.id : null,
+      referenceNumber: (result.transaction && result.transaction.refNumber) || rep.refNumber || rep.loanId,
+      confirmedAccountId: rep.accountId,
+      previousFormAccountId: rep.previousFormAccountId || null,
+      amount: result.repayment ? result.repayment.amount : rep.amount,
+      currency: result.repayment ? result.repayment.currency : (oldLoan ? oldLoan.currency : 'IQD'),
+      exchangeRate: result.repayment ? result.repayment.exchangeRate : (oldLoan ? oldLoan.exchangeRate : null),
+      amountIQD: result.transaction ? result.transaction.amountIQD : (result.repayment ? result.repayment.amountIQD : 0),
+      balanceBefore: beforeBalances[rep.accountId],
+      balanceAfter: afterBalances[rep.accountId],
+      partner: (result.loan && (result.loan.personName || result.loan.partner)) || '',
+      notes: (result.repayment && result.repayment.notes) || rep.notes || '',
+      confirmedBy: req.user.name,
+      idempotencyKey: idempotencyKey || null
+    });
+    fireWhatsApp(() => wa.notifyLoanEvent({
+      action: 'repaid',
+      loan: result.loan,
+      repayment: result.repayment,
+      oldLoan,
+      beforeBalances,
+      afterBalances,
+      partnerSummary,
+      performedBy: req.user.name,
+      requestKey: idempotencyKey || undefined
+    }));
     res.status(201).json({ message: 'Repayment logged.', ...result });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to record repayment.');
@@ -519,7 +951,21 @@ app.delete('/api/loan-repayments/:id', authMiddleware, adminMiddleware, (req, re
     return res.status(403).json({ error: 'Deleting repayments is switched off by the owner.', code: 'FEATURE_DISABLED' });
   }
   try {
+    const oldRep = readRepSnapshot(req.params.id);
+    const beforeBalances = db.allAccountBalances();
     const result = db.deleteLoanRepayment(req.params.id);
+    const afterBalances = db.allAccountBalances();
+    if (result.loan && oldRep) {
+      fireWhatsApp(() => wa.notifyLoanEvent({
+        action: 'repayment_deleted',
+        loan: result.loan,
+        repayment: oldRep,
+        beforeBalances,
+        afterBalances,
+        performedBy: req.user.name,
+        requestKey: req.headers['x-idempotency-key']
+      }));
+    }
     res.json({ message: 'Repayment record removed.', ...result });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to delete repayment.');
@@ -547,7 +993,20 @@ app.post('/api/system/reset', authMiddleware, adminMiddleware, (req, res) => {
   const snapshot = guardBulkDelete(req, res, 'prereset_all');
   if (!snapshot) return;
   try {
+    const beforeBalances = db.allAccountBalances();
     db.resetEverything();
+    const afterBalances = db.allAccountBalances();
+    fireWhatsApp(() => wa.notifyOtherFinancialChange({
+      eventType: 'system_reset',
+      refId: path.basename(snapshot),
+      previousBalance: sumBalances(beforeBalances),
+      newBalance: sumBalances(afterBalances),
+      currency: 'IQD',
+      changeReason: 'Full System Reset to Zero',
+      notes: `Safety snapshot: ${path.basename(snapshot)}`,
+      performedBy: req.user.name,
+      requestKey: req.headers['x-idempotency-key']
+    }));
     res.json({ message: 'System reset to zero.', snapshot: path.basename(snapshot) });
   } catch (err) {
     sendLedgerError(res, err, 'Failed to reset the system.');
@@ -600,7 +1059,20 @@ app.post('/api/restore', authMiddleware, adminMiddleware, (req, res) => {
       backupData = backupData.data;
     }
 
+    const beforeBalances = db.allAccountBalances();
     db.restoreBackup(backupData, { allowEmpty: req.body.allowEmpty === true || backupData.allowEmpty === true });
+    const afterBalances = db.allAccountBalances();
+    fireWhatsApp(() => wa.notifyOtherFinancialChange({
+      eventType: 'backup_restored',
+      refId: 'BACKUP_RESTORE',
+      previousBalance: sumBalances(beforeBalances),
+      newBalance: sumBalances(afterBalances),
+      currency: 'IQD',
+      changeReason: 'Database Restored from Backup',
+      notes: backupData.exportedAt ? `Backup exported at: ${backupData.exportedAt}` : '',
+      performedBy: req.user.name,
+      requestKey: req.headers['x-idempotency-key']
+    }));
     res.json({ message: 'System database restored successfully from backup.' });
   } catch (err) {
     console.error('[API Restore Error]:', err.message);
@@ -608,6 +1080,135 @@ app.post('/api/restore', authMiddleware, adminMiddleware, (req, res) => {
     if (err.code) body.code = err.code;
     res.status(err.status || 500).json(body);
   }
+});
+
+// ==========================================
+// WHATSAPP FINANCIAL NOTIFICATION ROUTES (ADMIN ONLY)
+// ==========================================
+
+app.get('/api/whatsapp/status', authMiddleware, adminMiddleware, (req, res) => {
+  const cfg = wa.getPublicConfig();
+  res.json({
+    provider: cfg.provider,
+    connected: cfg.connected,
+    qrStatus: cfg.qrStatus,
+    qrDataUrl: cfg.qrDataUrl,
+    qrUpdatedAt: cfg.qrUpdatedAt,
+    pairingCode: cfg.pairingCode,
+    hasSavedSession: cfg.hasSavedSession,
+    senderPhone: cfg.senderPhone,
+    senderPhoneE164: cfg.senderPhoneE164,
+    verifiedName: cfg.verifiedName,
+    verifiedDisplayPhone: cfg.verifiedDisplayPhone,
+    lastVerifiedAt: cfg.lastVerifiedAt,
+    lastError: cfg.lastError,
+    hasAccessToken: cfg.hasAccessToken,
+    stats: cfg.stats
+  });
+});
+
+app.get('/api/whatsapp/config', authMiddleware, adminMiddleware, (req, res) => {
+  res.json({
+    config: wa.getPublicConfig(),
+    categories: wa.ALL_CATEGORIES
+  });
+});
+
+app.put('/api/whatsapp/config', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    const config = wa.updateConfig(req.body || {});
+    const msg = config.provider === 'whatsapp_qr'
+      ? 'WhatsApp sender saved. Click "Connect via QR Code" to link your WhatsApp phone.'
+      : 'WhatsApp sender configuration saved. Click "Test Connection" to verify with Meta Cloud API.';
+    res.json({ message: msg, config });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message || 'Failed to save WhatsApp configuration.' });
+  }
+});
+
+app.post('/api/whatsapp/connect-qr', authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const { usePairingCode, pairingPhone, resetSession } = req.body || {};
+    const cfg = wa.getPublicConfig();
+    const phoneForPairing = usePairingCode ? (pairingPhone || cfg.senderPhoneE164 || cfg.senderPhone) : '';
+    const result = await wa.startQrConnection({
+      usePairingPhone: phoneForPairing,
+      resetSession: Boolean(resetSession)
+    });
+    res.status(result.ok ? 200 : 500).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || 'Failed to start WhatsApp QR session.' });
+  }
+});
+
+app.post('/api/whatsapp/test-connection', authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const result = await wa.testConnection();
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, connected: false, error: err.message || 'Failed to test WhatsApp connection.' });
+  }
+});
+
+app.post('/api/whatsapp/disconnect', authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const clearCredentials = Boolean(req.body && req.body.clearCredentials);
+    const config = await wa.disconnect({ clearCredentials });
+    res.json({ message: 'WhatsApp sender disconnected.', config });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to disconnect WhatsApp.' });
+  }
+});
+
+app.get('/api/whatsapp/recipients', authMiddleware, adminMiddleware, (req, res) => {
+  res.json({
+    recipients: wa.getRecipients(),
+    categories: wa.ALL_CATEGORIES
+  });
+});
+
+app.put('/api/whatsapp/recipients/:userId', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    const recipient = wa.updateRecipient(req.params.userId, req.body || {});
+    res.json({ message: `Notification preferences updated for ${recipient.name}.`, recipient });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message || 'Failed to update recipient preferences.' });
+  }
+});
+
+app.get('/api/whatsapp/notifications', authMiddleware, adminMiddleware, (req, res) => {
+  const { status, category, eventType, limit } = req.query || {};
+  res.json(wa.getNotificationHistory({ status, category, eventType, limit }));
+});
+
+app.post('/api/whatsapp/notifications/:id/retry', authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const result = await wa.retryNotification(req.params.id);
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(err.status || 400).json({ ok: false, error: err.message || 'Failed to retry notification.' });
+  }
+});
+
+// Meta Cloud API Delivery Status Webhook (upgrades 'sent' -> 'delivered' only upon provider confirmation)
+app.get('/api/whatsapp/webhook', (req, res) => {
+  const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '';
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  if (verifyToken && mode === 'subscribe' && token === verifyToken) {
+    return res.status(200).send(challenge);
+  }
+  return res.status(403).json({ error: 'Webhook verification failed.' });
+});
+
+app.post('/api/whatsapp/webhook', (req, res) => {
+  try {
+    wa.processWebhookStatus(req.body || {});
+  } catch (err) {
+    console.warn('[WhatsApp Webhook]:', err.message);
+  }
+  res.status(200).json({ received: true });
 });
 
 // Fallback to frontend index.html for SPA routing

@@ -735,6 +735,23 @@
         return true;
       },
 
+      async updateUserPhone(userId, phone) {
+        if (!isNodeBackend) {
+          const users = JSON.parse(localStorage.getItem('ordercenter_users') || '[]');
+          const updated = users.map(u => u.id === userId ? { ...u, phone } : u);
+          localStorage.setItem('ordercenter_users', JSON.stringify(updated));
+          return { phone };
+        }
+        const res = await fetch(`/api/users/${userId}/phone`, {
+          method: 'PUT',
+          headers: this.headers(),
+          body: JSON.stringify({ phone })
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.error || 'Failed to update phone number');
+        return d;
+      },
+
       async deleteUser(id) {
         if (!isNodeBackend) {
           const users = JSON.parse(localStorage.getItem('ordercenter_users') || '[]');
@@ -1062,12 +1079,25 @@
         return null;
       });
 
+      // Phone number cleaner & validator (no fixed length limit)
+      const sanitizePhoneInput = (value) => String(value || '').replace(/[^\d+\-\s()]/g, '');
+      const isValidPhoneNumber = (value) => /\d/.test(String(value || '').trim());
+
       // Modals for User Management
       const [isAddUserModalOpen, setIsAddUserModalOpen] = useState(false);
       const [newUserForm, setNewUserForm] = useState({
         name: '',
+        phone: '',
         password: '',
         role: 'user'
+      });
+      const [editPhoneModal, setEditPhoneModal] = useState({
+        isOpen: false,
+        id: '',
+        username: '',
+        name: '',
+        role: 'user',
+        phone: ''
       });
       const [resetPasswordModal, setResetPasswordModal] = useState({
         isOpen: false,
@@ -1100,10 +1130,16 @@
         e.preventDefault();
         const trimmedName = newUserForm.name.trim();
         const trimmedPassword = newUserForm.password.trim();
+        const formattedPhone = sanitizePhoneInput(newUserForm.phone).trim().replace(/\s+/g, ' ');
         const selectedRole = newUserForm.role || 'user';
 
         if (!trimmedName || !trimmedPassword) {
           triggerToast('Please fill in both full name and password.');
+          return;
+        }
+
+        if (!isValidPhoneNumber(formattedPhone)) {
+          triggerToast('Please enter a valid phone number.');
           return;
         }
 
@@ -1115,41 +1151,83 @@
           counter++;
         }
 
-        const newUser = {
+        let createdUser = {
           id: 'usr_' + Date.now(),
           name: trimmedName,
           username: finalUsername,
+          phone: formattedPhone,
           role: selectedRole,
           partner: 'Staff',
           createdAt: new Date().toISOString().split('T')[0],
           active: true
         };
 
-        const updatedUsers = [...users, newUser];
-        const updatedPasswords = { ...userPasswords, [finalUsername]: trimmedPassword };
+        if (typeof api !== 'undefined' && api.createUser) {
+          try {
+            const serverUser = await api.createUser({
+              name: createdUser.name,
+              username: createdUser.username,
+              phone: formattedPhone,
+              password: trimmedPassword,
+              role: createdUser.role,
+              partner: createdUser.partner
+            });
+            if (serverUser && serverUser.id) {
+              createdUser = {
+                ...createdUser,
+                ...serverUser,
+                phone: serverUser.phone || formattedPhone,
+                createdAt: serverUser.createdAt || serverUser.created_at || createdUser.createdAt
+              };
+            }
+          } catch (err) {
+            triggerToast(`Error: ${err.message || 'Could not create user.'}`);
+            return;
+          }
+        }
+
+        const updatedUsers = [...users, createdUser];
+        const updatedPasswords = { ...userPasswords, [createdUser.username]: trimmedPassword };
 
         setUsers(updatedUsers);
         setUserPasswords(updatedPasswords);
         localStorage.setItem('ordercenter_users', JSON.stringify(updatedUsers));
         localStorage.setItem('ordercenter_passwords', JSON.stringify(updatedPasswords));
 
-        if (typeof api !== 'undefined' && api.createUser) {
+        setIsAddUserModalOpen(false);
+        setNewUserForm({ name: '', phone: '', password: '', role: 'user' });
+        triggerToast(`User "${createdUser.name}" added successfully as ${selectedRole.toUpperCase()}!`);
+      };
+
+      const handleSaveUserPhone = async (e) => {
+        e.preventDefault();
+        const formattedPhone = sanitizePhoneInput(editPhoneModal.phone).trim().replace(/\s+/g, ' ');
+        if (!isValidPhoneNumber(formattedPhone)) {
+          triggerToast('Please enter a valid phone number.');
+          return;
+        }
+
+        if (typeof api !== 'undefined' && api.updateUserPhone) {
           try {
-            await api.createUser({
-              name: newUser.name,
-              username: newUser.username,
-              password: trimmedPassword,
-              role: newUser.role,
-              partner: newUser.partner
-            });
+            await api.updateUserPhone(editPhoneModal.id, formattedPhone);
           } catch (err) {
-            console.warn('[API] Could not create user on server:', err);
+            triggerToast(`Error: ${err.message || 'Could not update phone number.'}`);
+            return;
           }
         }
 
-        setIsAddUserModalOpen(false);
-        setNewUserForm({ name: '', password: '', role: 'user' });
-        triggerToast(`User "${newUser.name}" added successfully as ${selectedRole.toUpperCase()}!`);
+        const updatedUsers = users.map(u => u.id === editPhoneModal.id ? { ...u, phone: formattedPhone } : u);
+        setUsers(updatedUsers);
+        localStorage.setItem('ordercenter_users', JSON.stringify(updatedUsers));
+
+        if (currentUser && currentUser.id === editPhoneModal.id) {
+          const updatedCurrent = { ...currentUser, phone: formattedPhone };
+          setCurrentUser(updatedCurrent);
+          localStorage.setItem('ordercenter_session', JSON.stringify(updatedCurrent));
+        }
+
+        triggerToast(`Phone number for ${editPhoneModal.name} updated to ${formattedPhone}.`);
+        setEditPhoneModal({ isOpen: false, id: '', username: '', name: '', role: 'user', phone: '' });
       };
 
       const handleToggleUserStatus = async (userId) => {
@@ -2105,6 +2183,16 @@
         return null;
       };
 
+      // Helper function to resolve loan party identity strictly (external persons never count as Sarwar/Wazham)
+      const resolveLoanBorrowerPartnerKey = (loan) => {
+        if (!loan) return null;
+        const person = (loan.personName || '').toString().trim();
+        if (person) {
+          return getPartnerKey(person);
+        }
+        return getPartnerKey(loan.partner);
+      };
+
       // Metrics & Analytics
       const metrics = useMemo(() => {
         let totalRevenue = 0;
@@ -2114,10 +2202,22 @@
         let partnerLoans = { Sarwar: 0, Wazham: 0 };
         let companyGeneralIncome = 0;
 
+        const linkedLoanTxIds = new Set(loans.map(l => l.txId).filter(Boolean));
+        const linkedRepaymentTxIds = new Set(loanRepayments.map(r => r.txId).filter(Boolean));
+
         transactions.forEach((tx) => {
           const amtIQD = toIQD(tx);
-          const cat = (tx.category || '').toLowerCase();
-          const isLoan = cat.includes('loan') || cat.includes('advance') || cat.includes('قەرز') || cat.includes('fee recovery');
+          const cat = (tx.category || '').trim().toLowerCase();
+          const isLoan =
+            linkedLoanTxIds.has(tx.id) ||
+            linkedRepaymentTxIds.has(tx.id) ||
+            cat === 'company loan (taken)' ||
+            cat === 'company loan (given)' ||
+            cat === 'partner loan repayment' ||
+            cat === 'company loan repayment' ||
+            cat.includes('loan') ||
+            cat.includes('advance') ||
+            cat.includes('قەرز');
           const isDrawing = tx.type === 'withdrawal' || cat.includes('drawing') || cat.includes('ڕاکێشان');
           const pKey = getPartnerKey(tx.partner);
 
@@ -2137,7 +2237,7 @@
                 partnerLoans[pKey] = Math.max(0, partnerLoans[pKey] - amtIQD);
               }
             } else {
-              // "in Income it will be only that money the person bring it"
+              // Historical qualifying partner contributions ONLY (never reduced by loans or Pay Back repayments)
               if (pKey === 'Sarwar') {
                 partnerIncomes.Sarwar += amtIQD;
               } else if (pKey === 'Wazham') {
@@ -2155,26 +2255,54 @@
           }
         });
 
+        const repsByLoanId = new Map();
+        const seenRepIds = new Set();
+        loanRepayments.forEach(r => {
+          if (!r || !r.loanId || (r.id && seenRepIds.has(r.id))) return;
+          if (r.id) seenRepIds.add(r.id);
+          if (!repsByLoanId.has(r.loanId)) repsByLoanId.set(r.loanId, []);
+          repsByLoanId.get(r.loanId).push(r);
+        });
+
         const partnerLoansGiven = { Sarwar: 0, Wazham: 0 };
         const partnerLoansBorrowed = { Sarwar: 0, Wazham: 0 };
+        const partnerLoansBorrowedHistorical = { Sarwar: 0, Wazham: 0 };
 
         loans.forEach(l => {
-          if (l.status === 'active') {
-            const pKey = getPartnerKey(l.personName) || (getPartnerKey(l.partner) && (!l.personName || l.personName === l.partner));
-            if (pKey) {
-              const rem = toIQD({ ...l, amount: l.remainingAmount });
-              if (l.direction === 'given') {
-                partnerLoansGiven[pKey] += rem;
-              } else if (l.direction === 'borrowed') {
-                partnerLoansBorrowed[pKey] += rem;
-              }
-            }
+          const pKey = resolveLoanBorrowerPartnerKey(l);
+          if (!pKey) return;
+
+          const currency = l.currency || 'IQD';
+          const roundNative = (v) => currency === 'USD' ? Math.round(Number(v) * 100) / 100 : Math.round(Number(v));
+          const principalNative = roundNative(l.amount) || 0;
+          const principalIQD = toIQD({ ...l, amount: principalNative });
+          const loanReps = repsByLoanId.get(l.id) || [];
+          const repaidNative = roundNative(
+            loanReps.reduce((sum, r) => sum + (Number(r.amount) > 0 ? Number(r.amount) : 0), 0)
+          ) || 0;
+
+          let outstandingNative;
+          if (loanReps.length > 0) {
+            outstandingNative = roundNative(Math.max(0, principalNative - repaidNative));
+          } else {
+            outstandingNative = l.status === 'paid'
+              ? 0
+              : roundNative(Math.max(0, Number(l.remainingAmount !== undefined ? l.remainingAmount : principalNative)));
+          }
+          if (!(outstandingNative >= 0.005)) outstandingNative = 0;
+
+          const remIQD = toIQD({ ...l, amount: outstandingNative });
+          if (l.direction === 'given') {
+            partnerLoansGiven[pKey] += remIQD;
+          } else if (l.direction === 'borrowed') {
+            partnerLoansBorrowed[pKey] += remIQD;
+            partnerLoansBorrowedHistorical[pKey] += principalIQD;
           }
         });
 
         const effectivePartnerLoans = {
-          Sarwar: loans.length > 0 ? partnerLoansGiven.Sarwar : partnerLoans.Sarwar,
-          Wazham: loans.length > 0 ? partnerLoansGiven.Wazham : partnerLoans.Wazham
+          Sarwar: partnerLoansGiven.Sarwar,
+          Wazham: partnerLoansGiven.Wazham
         };
 
         const netProfit = totalRevenue - totalExpenses;
@@ -2192,9 +2320,10 @@
           partnerWithdrawals,
           partnerLoans: effectivePartnerLoans,
           partnerLoansGiven,
-          partnerLoansBorrowed
+          partnerLoansBorrowed,
+          partnerLoansBorrowedHistorical
         };
-      }, [transactions, loans]);
+      }, [transactions, loans, loanRepayments]);
 
       // Filtered Transactions
       const filteredTransactions = useMemo(() => {
@@ -3078,13 +3207,15 @@
       };
 
       const partnerSettlement = useMemo(() => {
-        // Any money given to the company by Sarwar or Wazham is added directly to Income Brought
-        const sarwarIncome = (metrics.partnerIncomes.Sarwar || 0) + ((metrics.partnerLoansBorrowed && metrics.partnerLoansBorrowed.Sarwar) || 0);
-        const wazhamIncome = (metrics.partnerIncomes.Wazham || 0) + ((metrics.partnerLoansBorrowed && metrics.partnerLoansBorrowed.Wazham) || 0);
+        // Income Brought = Non-loan Income assigned to partner + Original historical principal of "Company Takes Loan" from partner (NEVER reduced on Pay Back)
+        const sarwarIncome = (metrics.partnerIncomes.Sarwar || 0) + ((metrics.partnerLoansBorrowedHistorical && metrics.partnerLoansBorrowedHistorical.Sarwar) || 0);
+        const wazhamIncome = (metrics.partnerIncomes.Wazham || 0) + ((metrics.partnerLoansBorrowedHistorical && metrics.partnerLoansBorrowedHistorical.Wazham) || 0);
 
-        const sarwarLoan = metrics.partnerLoans.Sarwar;
-        const wazhamLoan = metrics.partnerLoans.Wazham;
+        // Active Loan = Outstanding personal partner debt owed to company (Total Partner Borrowings - Total Valid Repayments)
+        const sarwarLoan = metrics.partnerLoans.Sarwar || 0;
+        const wazhamLoan = metrics.partnerLoans.Wazham || 0;
 
+        // Net Due to Partner = Income Brought - Active Loan (may be negative; never forced to 0)
         const sarwarNetDue = sarwarIncome - sarwarLoan;
         const wazhamNetDue = wazhamIncome - wazhamLoan;
 
@@ -3097,8 +3228,8 @@
           wazhamWithdrawn: 0,
           sarwarLoan,
           wazhamLoan,
-          sarwarLoanBorrowed: 0,
-          wazhamLoanBorrowed: 0,
+          sarwarLoanBorrowed: metrics.partnerLoansBorrowed ? (metrics.partnerLoansBorrowed.Sarwar || 0) : 0,
+          wazhamLoanBorrowed: metrics.partnerLoansBorrowed ? (metrics.partnerLoansBorrowed.Wazham || 0) : 0,
           sarwarNetDue,
           wazhamNetDue
         };
@@ -7071,6 +7202,7 @@
                       <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider text-[10px]">
                         <tr>
                           <th className="p-3.5">User</th>
+                          <th className="p-3.5">Phone Number</th>
                           <th className="p-3.5">Role</th>
                           <th className="p-3.5">Department / Partner</th>
                           <th className="p-3.5">Status</th>
@@ -7102,6 +7234,31 @@
                                     <div className="text-[11px] text-slate-400 font-mono">@{u.username}</div>
                                   </div>
                                 </div>
+                              </td>
+
+                              <td className="p-3.5">
+                                {u.phone ? (
+                                  <span className="inline-flex items-center gap-1.5 font-mono font-bold text-slate-700 text-xs whitespace-nowrap">
+                                    <Icon name="phone" className="w-3.5 h-3.5 text-slate-400" />
+                                    <span>{u.phone}</span>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditPhoneModal({
+                                      isOpen: true,
+                                      id: u.id,
+                                      username: u.username,
+                                      name: u.name,
+                                      role: u.role,
+                                      phone: ''
+                                    })}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 text-[11px] font-bold transition whitespace-nowrap"
+                                  >
+                                    <Icon name="phone" className="w-3 h-3" />
+                                    <span>+ Add Phone</span>
+                                  </button>
+                                )}
                               </td>
 
                               <td className="p-3.5">
@@ -7146,6 +7303,21 @@
 
                               <td className="p-3.5 text-right">
                                 <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    onClick={() => setEditPhoneModal({
+                                      isOpen: true,
+                                      id: u.id,
+                                      username: u.username,
+                                      name: u.name,
+                                      role: u.role,
+                                      phone: u.phone || ''
+                                    })}
+                                    className="p-1.5 text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition"
+                                    title="Edit Phone Number"
+                                  >
+                                    <Icon name="phone" className="w-3.5 h-3.5" />
+                                  </button>
+
                                   <button
                                     onClick={() => {
                                       setShowResetPassword(false);
@@ -7215,6 +7387,18 @@
                         value={newUserForm.name}
                         onChange={(e) => setNewUserForm({ ...newUserForm, name: e.target.value })}
                         className="w-full p-2.5 text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#711612]"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">Phone Number *</label>
+                      <input
+                        type="tel"
+                        required
+                        placeholder="0000 000 0000"
+                        value={newUserForm.phone}
+                        onChange={(e) => setNewUserForm({ ...newUserForm, phone: sanitizePhoneInput(e.target.value) })}
+                        className="w-full p-2.5 text-xs font-mono font-bold tracking-wider bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#711612]"
                       />
                     </div>
 
@@ -7328,6 +7512,61 @@
                         className="px-5 py-2.5 bg-gradient-to-r from-[#711612] to-[#94201C] hover:from-[#5A0E0B] hover:to-[#7E1A16] text-white font-bold text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-[#711612]/20 transition"
                       >
                         Save Password
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* ===================== MODAL: UPDATE PHONE NUMBER ===================== */}
+            {editPhoneModal.isOpen && (
+              <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150 overflow-y-auto">
+                <div className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-8 shadow-2xl border border-slate-200 max-h-[92vh] sm:max-h-[90vh] overflow-y-auto">
+                  <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center">
+                        <Icon name="phone" className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h3 className="text-base sm:text-lg font-black text-slate-900">Update Phone Number</h3>
+                        <p className="text-xs text-slate-500">For @{editPhoneModal.username} ({editPhoneModal.name}) • {editPhoneModal.role === 'admin' ? 'Admin' : 'User'}</p>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => setEditPhoneModal({ isOpen: false, id: '', username: '', name: '', role: 'user', phone: '' })}
+                      className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+                    >
+                      <Icon name="x" className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleSaveUserPhone} className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">Phone Number *</label>
+                      <input
+                        type="tel"
+                        required
+                        placeholder="0000 000 0000"
+                        value={editPhoneModal.phone}
+                        onChange={(e) => setEditPhoneModal({ ...editPhoneModal, phone: sanitizePhoneInput(e.target.value) })}
+                        className="w-full p-2.5 text-xs font-mono font-bold tracking-wider bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#711612]"
+                      />
+                    </div>
+
+                    <div className="pt-4 flex items-center justify-end gap-3 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => setEditPhoneModal({ isOpen: false, id: '', username: '', name: '', role: 'user', phone: '' })}
+                        className="px-4 py-2.5 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-5 py-2.5 bg-gradient-to-r from-[#711612] to-[#94201C] hover:from-[#5A0E0B] hover:to-[#7E1A16] text-white font-bold text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-[#711612]/20 transition"
+                      >
+                        Save Phone Number
                       </button>
                     </div>
                   </form>
