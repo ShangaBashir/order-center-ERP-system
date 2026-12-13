@@ -2764,6 +2764,7 @@
       loans,
       loanRepayments,
       isAdmin,
+      pdfEnabled = false,
       formatIQD,
       getAccountName,
       getAccountShortName,
@@ -2962,7 +2963,7 @@
                   <Icon name="arrow-left" className="w-3.5 h-3.5" />
                   <span>All Accounts Ledger</span>
                 </button>
-                <button
+                {pdfEnabled && <button
                   type="button"
                   onClick={handleExportPdf}
                   disabled={exportingPdf || loading}
@@ -2971,7 +2972,7 @@
                 >
                   <Icon name="file-text" className="w-4 h-4" />
                   <span>{exportingPdf ? 'Generating PDF...' : 'Export PDF'}</span>
-                </button>
+                </button>}
               </div>
             </div>
 
@@ -4483,7 +4484,7 @@
       const [editingTx, setEditingTx] = useState(null);
       const [toastMessage, setToastMessage] = useState(null);
       const [confirmDialog, setConfirmDialog] = useState(null);
-      const [features, setFeatures] = useState({ feature_delete_repayment: true });
+      const [features, setFeatures] = useState({ feature_delete_repayment: true, feature_whatsapp_alerts: true, feature_pdf_statements: false });
       const [resetPwModal, setResetPwModal] = useState(null); // { password, error, busy }
       const [viewingTx, setViewingTx] = useState(null);
       const [pendingAccountConfirm, setPendingAccountConfirm] = useState(null);
@@ -8308,7 +8309,7 @@
 
                 {/* Mobile Top-Right Compact Controls (WhatsApp + Settings + Logout) */}
                 <div className="flex sm:hidden items-center gap-1 shrink-0">
-                  {isAdmin && (
+                  {isAdmin && features.feature_whatsapp_alerts && (
                     <button
                       type="button"
                       onClick={() => setIsWhatsAppModalOpen(true)}
@@ -8370,7 +8371,7 @@
                 {/* Desktop Quick Actions & Controls */}
                 <div className="hidden sm:flex items-center gap-2.5 shrink-0">
 
-                  {isAdmin && (
+                  {isAdmin && features.feature_whatsapp_alerts && (
                     <button
                       type="button"
                       onClick={() => setIsWhatsAppModalOpen(true)}
@@ -8931,6 +8932,7 @@
                 loans={loans}
                 loanRepayments={loanRepayments}
                 isAdmin={isAdmin}
+                pdfEnabled={!!features.feature_pdf_statements}
                 formatIQD={formatIQD}
                 getAccountName={getAccountName}
                 getAccountShortName={getAccountShortName}
@@ -10010,6 +10012,24 @@
                         ckb: 'دوگمەی سڕینەوە لەسەر هەر پارەدانەوەیەک لە وردەکاری قەرزدا پیشان دەدات. کاتێک کوژاوەیە، دوگمەکە دەشاردرێتەوە و سێرڤەر سڕینەوەی پارەدانەوە ڕەت دەکاتەوە.',
                         ar: 'يُظهر زر الحذف لكل دفعة سداد في تفاصيل القرض. عند الإيقاف يُخفى الزر ويرفض الخادم حذف الدفعات.'
                       }
+                    },
+                    {
+                      key: 'feature_whatsapp_alerts',
+                      label: 'WhatsApp alerts',
+                      desc: {
+                        en: 'Sends WhatsApp messages about money changes to the chosen recipients. When off, nothing is sent and the WhatsApp button is hidden.',
+                        ckb: 'نامەی واتسئاپ دەربارەی گۆڕانکاری پارە بۆ وەرگرە هەڵبژێردراوەکان دەنێرێت. کاتێک کوژاوەیە، هیچ شتێک نانێردرێت و دوگمەی واتسئاپ دەشاردرێتەوە.',
+                        ar: 'يرسل رسائل واتساب عن تغييرات الأموال إلى المستلمين المختارين. عند الإيقاف لا يُرسل شيء ويُخفى زر واتساب.'
+                      }
+                    },
+                    {
+                      key: 'feature_pdf_statements',
+                      label: 'A4 PDF statements',
+                      desc: {
+                        en: 'Shows "Export PDF" on account statements. Needs Chromium on the server; when off, the button is hidden and the server refuses PDF exports.',
+                        ckb: 'دوگمەی "Export PDF" لەسەر کەشفی هەژمار پیشان دەدات. پێویستی بە Chromium هەیە لەسەر سێرڤەر؛ کاتێک کوژاوەیە، دوگمەکە دەشاردرێتەوە و سێرڤەر PDF ڕەت دەکاتەوە.',
+                        ar: 'يُظهر زر "Export PDF" في كشوف الحساب. يحتاج Chromium على الخادم؛ عند الإيقاف يُخفى الزر ويرفض الخادم تصدير PDF.'
+                      }
                     }
                   ].map(f => (
                     <label key={f.key} className="flex items-start justify-between gap-4 p-3 rounded-2xl bg-slate-50 border border-slate-200 cursor-pointer">
@@ -10544,7 +10564,7 @@
           </main>
 
           {/* MODAL: WHATSAPP FINANCIAL NOTIFICATIONS SETTINGS (ADMIN ONLY) */}
-          {isAdmin && (
+          {isAdmin && features.feature_whatsapp_alerts && (
             <WhatsAppSettingsModal
               isOpen={isWhatsAppModalOpen}
               onClose={() => setIsWhatsAppModalOpen(false)}
