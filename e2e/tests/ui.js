@@ -4,6 +4,23 @@ const { expect } = require('@playwright/test');
 const txForm = page => page.locator('form', { has: page.getByRole('button', { name: /Post to Ledger|Update Entry/ }) });
 const transferForm = page => page.locator('form', { has: page.getByRole('button', { name: /Execute Transfer/ }) });
 
+// Since Dec 2026 every NEW money movement opens "Account Reconfirmation": pick the account(s) again,
+// Continue, then Confirm & Post. Older builds have no such step (then this does nothing).
+async function reconfirm(page, { account, to } = {}) {
+  const modal = page.getByTestId('account-reconfirm-modal');
+  try { await modal.waitFor({ state: 'visible', timeout: 4000 }); } catch { return false; }
+  if (to) {
+    await modal.getByTestId(`reconfirm-account-source-${account}`).click();
+    await modal.getByTestId(`reconfirm-account-dest-${to}`).click();
+  } else if (account) {
+    await modal.getByTestId(`reconfirm-account-primary-${account}`).click();
+  }
+  await modal.getByTestId('reconfirm-continue-btn').click();
+  await modal.getByTestId('reconfirm-post-btn').click();
+  await expect(modal).toHaveCount(0);
+  return true;
+}
+
 async function goOverview(page) {
   const b = page.locator('button:visible', { hasText: /Treasury Overview/ });
   if (await b.count()) await b.first().click();
@@ -23,6 +40,7 @@ async function addTx(page, { type, amount, account, memo }) {
   await f.locator('select:has(option[value="fib"])').first().selectOption(account);
   await f.getByPlaceholder(/Specify customer/).fill(memo);
   await f.getByRole('button', { name: /Post to Ledger/ }).click();
+  await reconfirm(page, { account });
   await expect(f).toHaveCount(0);
 }
 
@@ -65,7 +83,7 @@ async function deleteTx(page, memo) {
   await expect(page.getByText(/Transaction removed/).first()).toBeVisible();
 }
 
-module.exports = { txForm, transferForm, goOverview, addTx, openTransfer, fillTransfer, findInLedger, editTxAmount, deleteTx };
+module.exports = { reconfirm, txForm, transferForm, goOverview, addTx, openTransfer, fillTransfer, findInLedger, editTxAmount, deleteTx };
 
 // ---------- loans ----------
 const loanForm = page => page.locator('form', { has: page.getByRole('button', { name: /Record Loan|Update Loan|Not Enough Money/ }) });
@@ -80,6 +98,7 @@ async function addLoan(page, { direction, amount, account, memo }) {
   await f.locator('select:has(option[value="fib"])').first().selectOption(account);
   await f.getByPlaceholder('Optional notes...').fill(memo);
   await f.getByRole('button', { name: /Record Loan/ }).click();
+  await reconfirm(page, { account });
   await expect(f).toHaveCount(0);
 }
 
@@ -101,6 +120,7 @@ async function repay(page, memo, { amount, account } = {}) {
   if (amount !== undefined) await f.getByPlaceholder('Type amount...').fill(String(amount));
   if (account) await f.locator('select:has(option[value="fib"])').first().selectOption(account);
   await f.getByRole('button', { name: /Confirm (Repayment|Full Settlement)/ }).click();
+  await reconfirm(page, { account: account || 'cash' });
   return f;
 }
 

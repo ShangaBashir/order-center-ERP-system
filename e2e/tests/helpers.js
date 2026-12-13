@@ -18,6 +18,8 @@ const CLIENT_HEADERS = { 'X-ERP-Client': '2', 'Content-Type': 'application/json'
 const ALLOWED_CONSOLE = [
   /cdn\.tailwindcss\.com should not be used in production/,
   /in-browser Babel transformer/,
+  // The in-browser Babel note for scripts over 500 KB (public/index.html grew past it in Dec 2026)
+  /\[BABEL\] Note: The code generator has deoptimised the styling/,
 ];
 
 // ---------- DB (read-only) ----------
