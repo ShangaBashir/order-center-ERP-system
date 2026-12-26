@@ -41,6 +41,7 @@ test('transfer FIB -> Cash moves the money on screen and in the DB', async ({ pa
   const before = await expectScreenMatchesDb(page);
   const f = await ui.fillTransfer(page, { amount: 20019, from: 'fib', to: 'cash', memo: memo.transfer });
   await f.getByRole('button', { name: /Execute Transfer/ }).click();
+  await ui.reconfirm(page, { account: 'fib', to: 'cash' });
   await expect(f).toHaveCount(0);
   const row = q1('SELECT * FROM transactions WHERE notes = ?', memo.transfer);
   expect([row.type, row.account_id, row.to_account_id, row.amount]).toEqual(['transfer', 'fib', 'cash', 20019]);

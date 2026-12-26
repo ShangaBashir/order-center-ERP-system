@@ -83,6 +83,8 @@ function sumBalances(b) {
 }
 
 function fireWhatsApp(fn) {
+  // Switch: App Sections -> WhatsApp alerts (off: nothing is sent, no notification rows are written)
+  try { if (!db.getFeatures().feature_whatsapp_alerts) return; } catch (_) { return; }
   try {
     const p = fn();
     if (p && typeof p.catch === 'function') {
@@ -97,7 +99,18 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: '100mb' }));
+app.use(express.json({
+  limit: '100mb',
+  // Raw body kept for the Meta webhook signature check (X-Hub-Signature-256)
+  verify: (req, _res, buf) => { if (req.originalUrl && req.originalUrl.startsWith('/api/whatsapp/webhook')) req.rawBody = buf; }
+}));
+
+function featureDisabled(res, key) {
+  return res.status(403).json({ code: 'FEATURE_DISABLED', feature: key, error: 'This feature is switched off (Settings -> App Sections).' });
+}
+function requireFeature(key) {
+  return (req, res, next) => (db.getFeatures()[key] ? next() : featureDisabled(res, key));
+}
 app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 
 // Prevent stale mobile/desktop browser caching of API data across devices
@@ -687,7 +700,7 @@ app.get('/api/accounts/:accountId/statement', authMiddleware, (req, res) => {
 });
 
 // Professional A4 Vector PDF account statement (uses the exact same calculation engine & selected display order)
-app.get('/api/accounts/:accountId/statement/pdf', authMiddleware, async (req, res) => {
+app.get('/api/accounts/:accountId/statement/pdf', authMiddleware, requireFeature('feature_pdf_statements'), async (req, res) => {
   try {
     const { from, to, sort } = req.query || {};
     const statement = buildAccountStatement(db, req.params.accountId, {
@@ -1327,7 +1340,7 @@ app.put('/api/whatsapp/config', authMiddleware, adminMiddleware, (req, res) => {
   }
 });
 
-app.post('/api/whatsapp/connect-qr', authMiddleware, adminMiddleware, async (req, res) => {
+app.post('/api/whatsapp/connect-qr', authMiddleware, adminMiddleware, requireFeature('feature_whatsapp_alerts'), async (req, res) => {
   try {
     const { usePairingCode, pairingPhone, resetSession } = req.body || {};
     const cfg = wa.getPublicConfig();
@@ -1342,7 +1355,7 @@ app.post('/api/whatsapp/connect-qr', authMiddleware, adminMiddleware, async (req
   }
 });
 
-app.post('/api/whatsapp/test-connection', authMiddleware, adminMiddleware, async (req, res) => {
+app.post('/api/whatsapp/test-connection', authMiddleware, adminMiddleware, requireFeature('feature_whatsapp_alerts'), async (req, res) => {
   try {
     const result = await wa.testConnection();
     res.status(result.ok ? 200 : 400).json(result);
@@ -1395,7 +1408,7 @@ app.get('/api/whatsapp/notifications', authMiddleware, adminMiddleware, (req, re
   res.json(wa.getNotificationHistory({ status, category, eventType, limit }));
 });
 
-app.post('/api/whatsapp/notifications/:id/retry', authMiddleware, adminMiddleware, async (req, res) => {
+app.post('/api/whatsapp/notifications/:id/retry', authMiddleware, adminMiddleware, requireFeature('feature_whatsapp_alerts'), async (req, res) => {
   try {
     const result = await wa.retryNotification(req.params.id);
     res.status(result.ok ? 200 : 400).json(result);
@@ -1417,6 +1430,14 @@ app.get('/api/whatsapp/webhook', (req, res) => {
 });
 
 app.post('/api/whatsapp/webhook', (req, res) => {
+  // Only Meta may post here: the X-Hub-Signature-256 HMAC (app secret) must match. Without a configured
+  // WHATSAPP_APP_SECRET every POST is refused.
+  const appSecret = process.env.WHATSAPP_APP_SECRET || '';
+  const sig = String(req.get('X-Hub-Signature-256') || '');
+  if (!appSecret || !req.rawBody || !sig.startsWith('sha256=')) return res.status(403).json({ error: 'Invalid webhook signature.' });
+  const expected = 'sha256=' + require('crypto').createHmac('sha256', appSecret).update(req.rawBody).digest('hex');
+  const a = Buffer.from(expected); const b = Buffer.from(sig);
+  if (a.length !== b.length || !require('crypto').timingSafeEqual(a, b)) return res.status(403).json({ error: 'Invalid webhook signature.' });
   try {
     wa.processWebhookStatus(req.body || {});
   } catch (err) {

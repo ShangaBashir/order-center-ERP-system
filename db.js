@@ -346,7 +346,9 @@ function assertSufficientFunds(accountId, requestedIQD, {
 }
 
 // Feature switches stored in system_settings ('1' = on, '0' = off). Missing = default.
-const FEATURE_DEFAULTS = { feature_delete_repayment: true };
+// feature_whatsapp_alerts: WhatsApp financial alerts (default ON; nothing is sent until an admin links a number and turns on recipients)
+// feature_pdf_statements: A4 PDF account statements (default OFF: needs Chromium on the server, which the container does not have)
+const FEATURE_DEFAULTS = { feature_delete_repayment: true, feature_whatsapp_alerts: true, feature_pdf_statements: false };
 function getFeatures() {
   const out = { ...FEATURE_DEFAULTS };
   Object.keys(FEATURE_DEFAULTS).forEach(k => {
