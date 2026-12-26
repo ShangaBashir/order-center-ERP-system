@@ -1,0 +1,12 @@
+[phases.setup]
+nixPkgs = ["nodejs_22", "chromium", "fontconfig", "noto-fonts", "noto-fonts-cjk-sans"]
+
+[variables]
+NODE_ENV = "production"
+ERP_TIMEZONE = "Asia/Baghdad"
+PUPPETEER_SKIP_DOWNLOAD = "true"
+CHROME_EXECUTABLE_PATH = "/root/.nix-profile/bin/chromium"
+PUPPETEER_EXECUTABLE_PATH = "/root/.nix-profile/bin/chromium"
+
+[start]
+cmd = "node server.js"

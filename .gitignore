@@ -1,5 +1,6 @@
 # Node dependencies
 node_modules/
+.cache/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
@@ -7,12 +8,14 @@ yarn-error.log*
 # Environment and local variables
 .env
 .env.local
+.env.sandbox
 
 # SQLite temporary, lock, and backup files
 data/*.db-wal
 data/*.db-shm
 data/*.db-journal
 data/backups/
+data/sandbox/
 data/whatsapp_session/
 data/.wa_secret.key
 

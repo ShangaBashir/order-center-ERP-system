@@ -1,0 +1,17 @@
+services:
+  order-center-erp:
+    build: .
+    container_name: order-center-erp
+    # Always-on 24/7 restart policy across crashes and host reboots
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - ERP_TIMEZONE=Asia/Baghdad
+      # Optional: set a fixed 32+ char secret so encrypted WhatsApp auth survives container rebuilds even without .wa_secret.key
+      # - WHATSAPP_ENCRYPTION_KEY=replace-with-strong-random-secret
+    volumes:
+      # Persistent storage for SQLite DB (transactions, encrypted WhatsApp auth state, notification queue)
+      - ./data:/app/data

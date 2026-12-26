@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const BUSINESS_TIMEZONE = process.env.ERP_TIMEZONE || 'Asia/Baghdad';
 
@@ -174,7 +175,7 @@ function isValidYmd(s) {
 // ==========================================
 // AUTHORITATIVE ACCOUNT STATEMENT BUILDER
 // ==========================================
-function buildAccountStatement(erpDb, accountId, { fromDate = '', toDate = '', sort = 'asc' } = {}) {
+function buildAccountStatement(erpDb, accountId, { fromDate = '', toDate = '', sort = 'desc' } = {}) {
   const accId = String(accountId || '').toLowerCase().trim();
   const isAllAccounts = accId === 'all';
   const account = isAllAccounts ? ALL_ACCOUNTS_META : ACCOUNT_META[accId];
@@ -355,8 +356,8 @@ function buildAccountStatement(erpDb, accountId, { fromDate = '', toDate = '', s
   const allTimeEndingBalance = running;
   const reconcilesWithTreasury = Math.abs(allTimeEndingBalance - currentTreasuryBalance) < 0.01;
 
-  // Apply visual sort order ONLY AFTER running balances are locked
-  const sortOrder = sort === 'desc' ? 'desc' : 'asc';
+  // Apply visual sort order ONLY AFTER chronological running balances are locked (default: Newest First)
+  const sortOrder = sort === 'asc' ? 'asc' : 'desc';
   const displayRows = sortOrder === 'desc' ? [...periodRows].reverse() : periodRows;
 
   const firstTxDate = enriched.length > 0 ? enriched[0].localDate : '';
@@ -395,46 +396,233 @@ function buildAccountStatement(erpDb, accountId, { fromDate = '', toDate = '', s
 }
 
 // ==========================================
-// CHROMIUM / EDGE AUTO-DETECTION & VECTOR PDF GENERATOR
+// EMBEDDED KURDISH / ARABIC / ENGLISH FONTS (100% OFFLINE — NRT-Reg.ttf MANDATORY)
+// ==========================================
+let cachedFontCss = null;
+function getEmbeddedFontCss() {
+  if (cachedFontCss !== null) return cachedFontCss;
+  const blocks = [];
+
+  // Mandatory primary Kurdish & Arabic font: NRT-Reg.ttf
+  const nrtCandidates = [
+    path.join(__dirname, 'assets', 'fonts', 'NRT-Reg.ttf'),
+    path.join(__dirname, 'public', 'fonts', 'NRT-Reg.ttf'),
+  ];
+  const nrtPath = nrtCandidates.find((p) => fs.existsSync(p));
+  if (!nrtPath) {
+    throw new Error(`Mandatory Kurdish/Arabic font NRT-Reg.ttf not found (checked ${nrtCandidates.join(', ')}).`);
+  }
+  const nrtB64 = fs.readFileSync(nrtPath).toString('base64');
+  blocks.push(
+    `@font-face { font-family: 'NRT Kurdish'; font-style: normal; font-weight: 100 900; font-display: block; src: url(data:font/ttf;base64,${nrtB64}) format('truetype'); unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF; }`
+  );
+  blocks.push(
+    `@font-face { font-family: 'NRT'; font-style: normal; font-weight: 100 900; font-display: block; src: url(data:font/ttf;base64,${nrtB64}) format('truetype'); }`
+  );
+
+  // Secondary glyph fallback ONLY for extended digits not present in NRT-Reg.ttf
+  try {
+    const fontDir = path.join(path.dirname(require.resolve('@fontsource/noto-sans-arabic/package.json')), 'files');
+    const defs = [
+      { file: 'noto-sans-arabic-arabic-400-normal.woff2', weight: 400, range: 'U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF, U+200C-200E, U+2010-2011, U+204F, U+2E41' },
+      { file: 'noto-sans-arabic-arabic-700-normal.woff2', weight: 700, range: 'U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF, U+200C-200E, U+2010-2011, U+204F, U+2E41' },
+      { file: 'noto-sans-arabic-latin-400-normal.woff2', weight: 400, range: 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212' },
+      { file: 'noto-sans-arabic-latin-700-normal.woff2', weight: 700, range: 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212' }
+    ];
+    for (const d of defs) {
+      const full = path.join(fontDir, d.file);
+      if (fs.existsSync(full)) {
+        const b64 = fs.readFileSync(full).toString('base64');
+        blocks.push(`@font-face { font-family: 'Noto Sans Arabic'; font-style: normal; font-weight: ${d.weight}; font-display: block; src: url(data:font/woff2;base64,${b64}) format('woff2'); unicode-range: ${d.range}; }`);
+      }
+    }
+  } catch (err) {
+    console.warn('[PDF Fonts] Optional fallback @fontsource/noto-sans-arabic unavailable:', err.message);
+  }
+
+  cachedFontCss = blocks.join('\n    ');
+  return cachedFontCss;
+}
+
+// ==========================================
+// CROSS-PLATFORM CHROMIUM AUTO-DETECTION & VECTOR PDF ENGINE
 // ==========================================
 let sharedBrowser = null;
+let browserLaunchPromise = null;
+let idleCloseTimer = null;
+const BROWSER_IDLE_MS = 5 * 60 * 1000; // Release browser memory cleanly after 5m idle
 
-function findBrowserExecutable() {
-  const candidates = [
-    process.env.CHROME_EXECUTABLE_PATH,
-    process.env.PUPPETEER_EXECUTABLE_PATH,
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-  ].filter(Boolean);
+function loadPuppeteerModule() {
+  try {
+    return { mod: require('puppeteer'), isFull: true };
+  } catch (_) {
+    return { mod: require('puppeteer-core'), isFull: false };
+  }
+}
 
-  for (const p of candidates) {
+function isUsableExecutable(filePath) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  const trimmed = filePath.trim();
+  if (!trimmed) return false;
+  try {
+    if (!fs.existsSync(trimmed)) return false;
+    const stat = fs.statSync(trimmed);
+    if (!stat.isFile()) return false;
+    if (process.platform !== 'win32') {
+      fs.accessSync(trimmed, fs.constants.X_OK);
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function lookupOnPath(names) {
+  const cmd = process.platform === 'win32' ? 'where' : 'which';
+  for (const name of names) {
     try {
-      if (fs.existsSync(p)) return p;
+      const out = execFileSync(cmd, [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2500 });
+      const lines = String(out || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      for (const candidate of lines) {
+        if (isUsableExecutable(candidate)) return candidate;
+      }
     } catch (_) {}
   }
   return null;
 }
 
-async function getPdfBrowser() {
-  if (sharedBrowser && sharedBrowser.connected) return sharedBrowser;
-  const puppeteer = require('puppeteer-core');
-  const executablePath = findBrowserExecutable();
-  if (!executablePath) {
-    throw new Error('No Chromium/Chrome/Edge executable found on server for PDF generation. Set CHROME_EXECUTABLE_PATH.');
+async function resolveBrowserExecutable() {
+  // 1. Explicit production environment variable override
+  for (const envVar of ['CHROME_EXECUTABLE_PATH', 'PUPPETEER_EXECUTABLE_PATH', 'CHROMIUM_PATH']) {
+    const val = process.env[envVar];
+    if (isUsableExecutable(val)) {
+      return { executablePath: val.trim(), source: `env:${envVar}` };
+    }
   }
-  sharedBrowser = await puppeteer.launch({
-    executablePath,
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
-  });
-  sharedBrowser.on('disconnected', () => { sharedBrowser = null; });
-  return sharedBrowser;
+
+  // 2. Puppeteer's bundled Chrome-for-Testing (installed via `npm install` into .cache/puppeteer)
+  const { mod, isFull } = loadPuppeteerModule();
+  if (isFull && typeof mod.executablePath === 'function') {
+    try {
+      const bundled = await Promise.resolve(mod.executablePath());
+      if (isUsableExecutable(bundled)) {
+        return { executablePath: bundled, source: 'puppeteer:bundled' };
+      }
+    } catch (_) {}
+  }
+
+  // 3. Dynamic PATH lookup across Linux/macOS/Windows
+  const pathFound = lookupOnPath(
+    process.platform === 'win32'
+      ? ['chrome.exe', 'msedge.exe']
+      : ['chromium', 'chromium-browser', 'google-chrome-stable', 'google-chrome']
+  );
+  if (pathFound) {
+    return { executablePath: pathFound, source: 'system:PATH' };
+  }
+
+  // 4. Standard OS install locations
+  const osCandidates = process.platform === 'win32'
+    ? [
+        path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Google\\Chrome\\Application\\chrome.exe'),
+        path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Google\\Chrome\\Application\\chrome.exe'),
+        path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
+        path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Microsoft\\Edge\\Application\\msedge.exe')
+      ]
+    : process.platform === 'darwin'
+      ? [
+          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          '/Applications/Chromium.app/Contents/MacOS/Chromium',
+          '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+        ]
+      : [
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser',
+          '/usr/bin/google-chrome-stable',
+          '/usr/bin/google-chrome',
+          '/snap/bin/chromium',
+          '/usr/local/bin/chromium',
+          '/usr/local/bin/google-chrome'
+        ];
+
+  for (const candidate of osCandidates) {
+    if (isUsableExecutable(candidate)) {
+      return { executablePath: candidate, source: 'system:standard' };
+    }
+  }
+
+  return null;
+}
+
+function buildLaunchArgs() {
+  const args = [
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--font-render-hinting=none'
+  ];
+  // Enable Chromium's OS sandbox whenever supported; only disable when running as root or inside Linux containers
+  const isLinux = process.platform === 'linux';
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  const inContainer = isLinux && (fs.existsSync('/.dockerenv') || Boolean(process.env.KUBERNETES_SERVICE_HOST) || Boolean(process.env.RENDER) || Boolean(process.env.RAILWAY_ENVIRONMENT));
+  const forceNoSandbox = process.env.PUPPETEER_NO_SANDBOX === 'true' || process.env.PUPPETEER_NO_SANDBOX === '1';
+  if (isLinux && (isRoot || inContainer || forceNoSandbox)) {
+    args.push('--no-sandbox', '--disable-setuid-sandbox');
+  }
+  return args;
+}
+
+function bumpIdleBrowserTimer() {
+  if (idleCloseTimer) clearTimeout(idleCloseTimer);
+  idleCloseTimer = setTimeout(() => {
+    idleCloseTimer = null;
+    closePdfBrowser().catch(() => {});
+  }, BROWSER_IDLE_MS);
+  if (idleCloseTimer.unref) idleCloseTimer.unref();
+}
+
+async function getPdfBrowser() {
+  if (sharedBrowser && sharedBrowser.connected) {
+    bumpIdleBrowserTimer();
+    return sharedBrowser;
+  }
+  if (browserLaunchPromise) return browserLaunchPromise;
+
+  browserLaunchPromise = (async () => {
+    const { mod } = loadPuppeteerModule();
+    const resolved = await resolveBrowserExecutable();
+    if (!resolved) {
+      const err = new Error('PDF generation engine is not available on this server. Please ensure Chromium is installed or run npm install with Puppeteer enabled.');
+      err.status = 503;
+      err.code = 'PDF_ENGINE_UNAVAILABLE';
+      throw err;
+    }
+    const browser = await mod.launch({
+      executablePath: resolved.executablePath,
+      headless: true,
+      args: buildLaunchArgs()
+    });
+    sharedBrowser = browser;
+    browser.on('disconnected', () => {
+      if (sharedBrowser === browser) sharedBrowser = null;
+    });
+    bumpIdleBrowserTimer();
+    return browser;
+  })();
+
+  try {
+    return await browserLaunchPromise;
+  } finally {
+    browserLaunchPromise = null;
+  }
+}
+
+async function getPdfHealth() {
+  const resolved = await resolveBrowserExecutable();
+  return {
+    ready: Boolean(resolved),
+    source: resolved ? resolved.source : 'missing',
+    fontsEmbedded: Boolean(getEmbeddedFontCss())
+  };
 }
 
 function formatIqdSigned(val) {
@@ -537,6 +725,7 @@ function buildStatementHtml(statement, { generatedBy = '' } = {}) {
   <meta charset="UTF-8" />
   <title>Account Statement — ${escapeHtml(account.name)}</title>
   <style>
+    ${getEmbeddedFontCss()}
     @page {
       size: A4 portrait;
       margin: 15mm 13mm 18mm 13mm;
@@ -547,7 +736,7 @@ function buildStatementHtml(statement, { generatedBy = '' } = {}) {
       padding: 0;
       background: #ffffff;
       color: #111827;
-      font-family: 'Segoe UI', 'Tahoma', 'Arial', 'Noto Sans Arabic', sans-serif;
+      font-family: 'NRT Kurdish', 'Segoe UI', 'Tahoma', 'Arial', 'Noto Sans Arabic', sans-serif;
       font-size: 8.8pt;
       line-height: 1.42;
       -webkit-print-color-adjust: exact;
@@ -852,6 +1041,7 @@ function buildStatementHtml(statement, { generatedBy = '' } = {}) {
       <tr><td class="meta-k">Account Name</td><td class="meta-v">${escapeHtml(account.name)}</td></tr>
       <tr><td class="meta-k">Account Currency</td><td class="meta-v">${escapeHtml(account.currency)}</td></tr>
       <tr><td class="meta-k">Statement Period</td><td class="meta-v">${escapeHtml(periodLabel)}</td></tr>
+      <tr><td class="meta-k">Display Order</td><td class="meta-v">${statement.sort === 'asc' ? 'Oldest First' : 'Newest First'}</td></tr>
       <tr><td class="meta-k">Generated Date</td><td class="meta-v">${escapeHtml(generatedAt)}</td></tr>
       <tr><td class="meta-k">Prepared By</td><td class="meta-v">${escapeHtml(generatedBy || 'Authorized User')}</td></tr>
     </table>
@@ -919,43 +1109,427 @@ function buildStatementHtml(statement, { generatedBy = '' } = {}) {
 </html>`;
 }
 
-async function renderStatementPdf(statement, options = {}) {
-  const browser = await getPdfBrowser();
-  const page = await browser.newPage();
-  try {
-    const html = buildStatementHtml(statement, options);
-    await page.setContent(html, { waitUntil: 'load' });
-    const pdfUint8 = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      displayHeaderFooter: true,
-      margin: { top: '15mm', bottom: '18mm', left: '13mm', right: '13mm' },
-      headerTemplate: '<div></div>',
-      footerTemplate: `
-        <div style="width:100%; font-family:'Segoe UI',Arial,sans-serif; font-size:7.5pt; color:#6b7280; padding:4px 13mm 0 13mm; display:flex; justify-content:space-between; align-items:center; border-top:1px solid #e5e7eb;">
-          <span><strong style="color:#711612;">Order Center ERP</strong> &mdash; Account Statement</span>
-          <span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span>
-        </div>
-      `
-    });
-    return Buffer.from(pdfUint8);
-  } finally {
-    await page.close();
+async function renderHtmlToPdf(html, { footerTitle = 'Account Statement' } = {}) {
+  let lastErr = null;
+  // Retry once automatically if a cached browser instance unexpectedly disconnected
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const browser = await getPdfBrowser();
+    let page = null;
+    try {
+      page = await browser.newPage();
+      await page.setContent(html, { waitUntil: 'load', timeout: 30000 });
+      // Ensure mandatory embedded NRT-Reg.ttf Kurdish/Arabic font is fully loaded before generating PDF
+      const nrtLoaded = await page.evaluate(async () => {
+        if (document.fonts) {
+          await Promise.all([
+            document.fonts.load('400 16px "NRT Kurdish"', 'کۆمپانیای ئۆردەر سەنتەر'),
+            document.fonts.load('400 16px "NRT"', 'شركة أوردر سنتر'),
+          ]).catch(() => {});
+          if (document.fonts.ready) {
+            await document.fonts.ready;
+          }
+          return (
+            document.fonts.check('400 16px "NRT Kurdish"', 'کۆمپانیا') ||
+            document.fonts.check('400 16px "NRT"', 'کۆمپانیا')
+          );
+        }
+        return false;
+      });
+      if (!nrtLoaded) {
+        throw new Error('Mandatory NRT-Reg.ttf font failed to load in ERP PDF engine.');
+      }
+      const pdfUint8 = await page.pdf({
+        format: 'A4',
+        printBackground: true,
+        displayHeaderFooter: true,
+        margin: { top: '15mm', bottom: '18mm', left: '13mm', right: '13mm' },
+        headerTemplate: '<div></div>',
+        footerTemplate: `
+          <div style="width:100%; font-family:'Segoe UI',Arial,sans-serif; font-size:7.5pt; color:#6b7280; padding:4px 13mm 0 13mm; display:flex; justify-content:space-between; align-items:center; border-top:1px solid #e5e7eb;">
+            <span><strong style="color:#711612;">Order Center ERP</strong> &mdash; ${escapeHtml(footerTitle)}</span>
+            <span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span>
+          </div>
+        `
+      });
+      bumpIdleBrowserTimer();
+      return Buffer.from(pdfUint8);
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0 && /Target closed|Session closed|Connection closed|Protocol error/i.test(String(err.message || ''))) {
+        await closePdfBrowser();
+        continue;
+      }
+      throw err;
+    } finally {
+      if (page) {
+        try { await page.close(); } catch (_) {}
+      }
+    }
   }
+  throw lastErr;
+}
+
+async function renderStatementPdf(statement, options = {}) {
+  const html = buildStatementHtml(statement, options);
+  return renderHtmlToPdf(html, { footerTitle: 'Account Statement' });
+}
+
+// ==========================================
+// PARTNERS, EQUITY & LOANS REPORT PDF
+// ==========================================
+function buildPartnersReportHtml(erpDb, { generatedBy = '', sort = 'desc' } = {}) {
+  const partners = erpDb.getPartnerAccounting();
+  const sortDir = sort === 'asc' ? 1 : -1;
+  const compareByMovementTime = (a, b) => {
+    const ta = parseMovementTimestamp(a.date, a.createdAt).sortMs;
+    const tb = parseMovementTimestamp(b.date, b.createdAt).sortMs;
+    if (ta !== tb) return (ta - tb) * sortDir;
+    const ca = String(a.createdAt || '');
+    const cb = String(b.createdAt || '');
+    if (ca !== cb) return (ca < cb ? -1 : 1) * sortDir;
+    const ia = String(a.id || '');
+    const ib = String(b.id || '');
+    return ia === ib ? 0 : (ia < ib ? -1 : 1) * sortDir;
+  };
+  const loans = [...erpDb.getAllLoans()].sort(compareByMovementTime);
+  const repayments = [...erpDb.getAllLoanRepayments()].sort(compareByMovementTime);
+  const nowTz = formatInBusinessTz(new Date());
+  const generatedAt = `${nowTz.localDate} ${nowTz.localTimeFull}`;
+
+  const renderLoanAmount = (l) => {
+    const curr = l.currency === 'USD' ? 'USD' : 'IQD';
+    const rate = Number(l.exchangeRate) || 1500;
+    const iqd = curr === 'USD' ? Math.round((Number(l.amount) || 0) * rate) : Math.round(Number(l.amount) || 0);
+    if (curr === 'USD') {
+      return `<div class="amt-primary">${escapeHtml(formatUsdOnly(l.amount))}</div><div class="amt-secondary">${escapeHtml(formatIqdSuffix(iqd))}</div><div class="amt-rate">Rate: 1 USD = ${formatNumberOnly(rate)} IQD</div>`;
+    }
+    return `<div class="amt-primary">${escapeHtml(formatIqdSuffix(iqd))}</div>`;
+  };
+
+  const renderRemAmount = (l) => {
+    const curr = l.currency === 'USD' ? 'USD' : 'IQD';
+    const rate = Number(l.exchangeRate) || 1500;
+    const rem = Number(l.remainingAmount) || 0;
+    const iqd = curr === 'USD' ? Math.round(rem * rate) : Math.round(rem);
+    if (curr === 'USD') {
+      return `<div class="amt-primary">${escapeHtml(formatUsdOnly(rem))}</div><div class="amt-secondary">${escapeHtml(formatIqdSuffix(iqd))}</div>`;
+    }
+    return `<div class="amt-primary">${escapeHtml(formatIqdSuffix(iqd))}</div>`;
+  };
+
+  const loanRowsHtml = loans.map(l => {
+    const ts = parseMovementTimestamp(l.date, l.createdAt);
+    const accName = ACCOUNT_META[l.accountId] ? ACCOUNT_META[l.accountId].shortName : l.accountId;
+    const dirLabel = l.direction === 'borrowed' ? 'Company Takes Loan' : 'Company Gives Loan';
+    return `
+      <tr>
+        <td class="col-date"><div class="date-main">${escapeHtml(ts.localDate)}</div><div class="date-time">${escapeHtml(ts.localTime)}</div></td>
+        <td class="col-desc">
+          <div class="tx-head"><span class="tx-ref">${escapeHtml(l.personName || l.partner)}</span><span class="sep">&middot;</span><span class="tx-type">${escapeHtml(dirLabel)}</span><span class="sep">&middot;</span><span class="tx-cat">${escapeHtml(accName)}</span></div>
+          ${l.notes ? `<div class="tx-memo" dir="auto">${escapeHtml(l.notes).replace(/\r?\n/g, '<br/>')}</div>` : ''}
+          <div class="tx-meta">Partner: ${escapeHtml(l.partner || '—')} &middot; Status: ${escapeHtml(String(l.status || 'active').toUpperCase())}</div>
+        </td>
+        <td class="col-num">${renderLoanAmount(l)}</td>
+        <td class="col-num">${renderRemAmount(l)}</td>
+      </tr>
+    `;
+  }).join('');
+
+  const repRowsHtml = repayments.map(r => {
+    const ts = parseMovementTimestamp(r.date, r.createdAt);
+    const accName = ACCOUNT_META[r.accountId] ? ACCOUNT_META[r.accountId].shortName : r.accountId;
+    const curr = r.currency === 'USD' ? 'USD' : 'IQD';
+    const rate = Number(r.exchangeRate) || 1500;
+    const iqd = r.amountIQD !== null && r.amountIQD !== undefined ? Number(r.amountIQD) : (curr === 'USD' ? Math.round((Number(r.amount) || 0) * rate) : Math.round(Number(r.amount) || 0));
+    const amtHtml = curr === 'USD'
+      ? `<div class="amt-primary">${escapeHtml(formatUsdOnly(r.amount))}</div><div class="amt-secondary">${escapeHtml(formatIqdSuffix(iqd))}</div>`
+      : `<div class="amt-primary">${escapeHtml(formatIqdSuffix(iqd))}</div>`;
+    return `
+      <tr>
+        <td class="col-date"><div class="date-main">${escapeHtml(ts.localDate)}</div><div class="date-time">${escapeHtml(ts.localTime)}</div></td>
+        <td class="col-desc">
+          <div class="tx-head"><span class="tx-ref">${escapeHtml(r.personName || r.partner)}</span><span class="sep">&middot;</span><span class="tx-type">Loan Repayment</span><span class="sep">&middot;</span><span class="tx-cat">${escapeHtml(accName)}</span></div>
+          ${r.notes ? `<div class="tx-memo" dir="auto">${escapeHtml(r.notes).replace(/\r?\n/g, '<br/>')}</div>` : ''}
+        </td>
+        <td class="col-num">${amtHtml}</td>
+      </tr>
+    `;
+  }).join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Partners, Equity &amp; Loans Report — Order Center ERP</title>
+  <style>
+    ${getEmbeddedFontCss()}
+    @page { size: A4 portrait; margin: 15mm 13mm 18mm 13mm; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; background: #ffffff; color: #111827; font-family: 'NRT Kurdish', 'Segoe UI', 'Tahoma', 'Arial', 'Noto Sans Arabic', sans-serif; font-size: 8.8pt; line-height: 1.5; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .statement-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1.5px solid #711612; }
+    .brand-name { margin: 0; font-size: 16pt; font-weight: 800; color: #711612; }
+    .statement-title { margin: 4px 0 0 0; font-size: 10.5pt; font-weight: 600; color: #374151; letter-spacing: 0.6px; text-transform: uppercase; }
+    .meta-table { border-collapse: collapse; font-size: 8pt; }
+    .meta-table td { padding: 1.5px 0; border: none; }
+    .meta-k { color: #6b7280; font-weight: 600; padding-right: 12px; white-space: nowrap; }
+    .meta-v { color: #111827; font-weight: 700; text-align: right; white-space: nowrap; }
+    .partner-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
+    .partner-card { border: 1px solid #d1d5db; border-top: 2px solid #711612; border-radius: 4px; padding: 10px 12px; }
+    .partner-name { font-size: 10.5pt; font-weight: 800; color: #711612; margin: 0 0 8px 0; }
+    .p-row { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px solid #f3f4f6; font-size: 8.2pt; }
+    .p-row:last-child { border-bottom: none; padding-top: 5px; font-weight: 800; }
+    .p-val { font-family: 'Consolas', monospace; font-weight: 700; }
+    .section-title { font-size: 9.2pt; font-weight: 800; color: #711612; text-transform: uppercase; letter-spacing: 0.4px; margin: 14px 0 6px 0; }
+    table.ledger { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 8.1pt; margin-bottom: 10px; }
+    table.ledger thead { display: table-header-group; }
+    table.ledger tr { break-inside: avoid; page-break-inside: avoid; }
+    table.ledger th { background: #fff; color: #711612; font-size: 7.2pt; font-weight: 800; text-transform: uppercase; padding: 6px; text-align: left; border-top: 1px solid #d1d5db; border-bottom: 1.5px solid #711612; }
+    table.ledger th.col-num { text-align: right; }
+    table.ledger td { padding: 6px; border-bottom: 1px solid #e5e7eb; vertical-align: top; word-wrap: break-word; }
+    .col-date { width: 14%; }
+    .col-desc { width: 52%; }
+    .col-num { width: 17%; text-align: right; font-variant-numeric: tabular-nums; }
+    .date-main { font-family: 'Consolas', monospace; font-size: 7.8pt; font-weight: 600; }
+    .date-time { font-family: 'Consolas', monospace; font-size: 7pt; color: #6b7280; }
+    .tx-head { font-size: 7.6pt; color: #374151; }
+    .tx-ref { font-weight: 700; color: #111827; }
+    .tx-type { font-weight: 700; }
+    .tx-cat { color: #4b5563; }
+    .sep { color: #9ca3af; margin: 0 3px; }
+    .tx-memo { margin-top: 2.5px; font-size: 8pt; color: #111827; unicode-bidi: plaintext; text-align: left; }
+    .tx-meta { margin-top: 2px; font-size: 7pt; color: #6b7280; }
+    .amt-primary { font-family: 'Consolas', monospace; font-size: 8pt; font-weight: 700; white-space: nowrap; }
+    .amt-secondary { font-family: 'Consolas', monospace; font-size: 7pt; color: #4b5563; white-space: nowrap; }
+    .amt-rate { font-size: 6.3pt; color: #6b7280; white-space: nowrap; }
+    .amt-neg { color: #991b1b; }
+    tr.empty-row td { text-align: center; color: #6b7280; padding: 14px; font-style: italic; }
+  </style>
+</head>
+<body>
+  <header class="statement-header">
+    <div>
+      <h1 class="brand-name">Order Center ERP</h1>
+      <div class="statement-title">Partners, Equity &amp; Loans Report</div>
+    </div>
+    <table class="meta-table">
+      <tr><td class="meta-k">Reporting Currency</td><td class="meta-v">IQD</td></tr>
+      <tr><td class="meta-k">Generated Date</td><td class="meta-v">${escapeHtml(generatedAt)}</td></tr>
+      <tr><td class="meta-k">Prepared By</td><td class="meta-v">${escapeHtml(generatedBy || 'Authorized User')}</td></tr>
+    </table>
+  </header>
+
+  <section class="partner-grid">
+    ${['Sarwar', 'Wazham'].map(p => {
+      const d = partners[p] || { incomeBrought: 0, activeLoan: 0, netDue: 0 };
+      return `
+        <div class="partner-card">
+          <h2 class="partner-name">${escapeHtml(p)}</h2>
+          <div class="p-row"><span>Income Brought (Historical)</span><span class="p-val">${escapeHtml(formatIqdSigned(d.incomeBrought))}</span></div>
+          <div class="p-row"><span>Active Loan (Outstanding)</span><span class="p-val">${escapeHtml(formatIqdSigned(d.activeLoan))}</span></div>
+          <div class="p-row"><span>Net Due to Partner</span><span class="p-val ${d.netDue < 0 ? 'amt-neg' : ''}">${escapeHtml(formatIqdSigned(d.netDue))}</span></div>
+        </div>
+      `;
+    }).join('')}
+  </section>
+
+  <div class="section-title">Partner &amp; Company Loans Register (${loans.length})</div>
+  <table class="ledger">
+    <thead>
+      <tr>
+        <th class="col-date">Date</th>
+        <th class="col-desc">Party / Direction / Notes</th>
+        <th class="col-num">Original Amount</th>
+        <th class="col-num">Remaining</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${loans.length > 0 ? loanRowsHtml : '<tr class="empty-row"><td colspan="4">No loan records found.</td></tr>'}
+    </tbody>
+  </table>
+
+  <div class="section-title">Loan Repayments History (${repayments.length})</div>
+  <table class="ledger">
+    <thead>
+      <tr>
+        <th class="col-date">Date</th>
+        <th class="col-desc">Party / Account / Notes</th>
+        <th class="col-num">Repayment Amount</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${repayments.length > 0 ? repRowsHtml : '<tr class="empty-row"><td colspan="3">No loan repayments recorded yet.</td></tr>'}
+    </tbody>
+  </table>
+</body>
+</html>`;
+}
+
+async function renderPartnersReportPdf(erpDb, options = {}) {
+  const html = buildPartnersReportHtml(erpDb, options);
+  return renderHtmlToPdf(html, { footerTitle: 'Partners, Equity & Loans Report' });
+}
+
+// ==========================================
+// FINANCIAL ANALYTICS (INCOME & EXPENSE) REPORT PDF
+// ==========================================
+function buildAnalyticsReportHtml(erpDb, { generatedBy = '' } = {}) {
+  const balances = erpDb.allAccountBalances();
+  const totalLiquidity = Object.values(balances).reduce((s, v) => s + (Number(v) || 0), 0);
+  const txs = erpDb.getAllTransactions();
+  const nowTz = formatInBusinessTz(new Date());
+  const generatedAt = `${nowTz.localDate} ${nowTz.localTimeFull}`;
+
+  let totalRevenue = 0;
+  let totalExpenses = 0;
+  const incomeCats = {};
+  const expenseCats = {};
+
+  for (const tx of txs) {
+    const amt = Number(tx.amountIQD) || 0;
+    const cat = tx.category || 'General Operations';
+    if (tx.type === 'income') {
+      totalRevenue += amt;
+      incomeCats[cat] = (incomeCats[cat] || 0) + amt;
+    } else if (tx.type === 'expense' || tx.type === 'withdrawal') {
+      totalExpenses += amt;
+      expenseCats[cat] = (expenseCats[cat] || 0) + amt;
+    }
+  }
+  const netProfit = totalRevenue - totalExpenses;
+
+  const accountRows = Object.values(ACCOUNT_META).map(acc => {
+    const bal = Number(balances[acc.id]) || 0;
+    const share = totalLiquidity > 0 ? ((bal / totalLiquidity) * 100).toFixed(1) : '0.0';
+    return `
+      <tr>
+        <td>${escapeHtml(acc.name)}</td>
+        <td class="col-num">${escapeHtml(acc.currency)}</td>
+        <td class="col-num">${share}%</td>
+        <td class="col-num ${bal < 0 ? 'amt-neg' : ''}">${escapeHtml(formatIqdSigned(bal))}</td>
+      </tr>
+    `;
+  }).join('');
+
+  const catRows = (map, total) => {
+    const entries = Object.entries(map).sort((a, b) => b[1] - a[1]);
+    if (entries.length === 0) return '<tr class="empty-row"><td colspan="3">No entries recorded.</td></tr>';
+    return entries.map(([cat, amt]) => {
+      const pct = total > 0 ? ((amt / total) * 100).toFixed(1) : '0.0';
+      return `<tr><td dir="auto">${escapeHtml(cat)}</td><td class="col-num">${pct}%</td><td class="col-num">${escapeHtml(formatIqdSigned(amt))}</td></tr>`;
+    }).join('');
+  };
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Financial Analytics &amp; Income/Expense Report — Order Center ERP</title>
+  <style>
+    ${getEmbeddedFontCss()}
+    @page { size: A4 portrait; margin: 15mm 13mm 18mm 13mm; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; background: #ffffff; color: #111827; font-family: 'NRT Kurdish', 'Segoe UI', 'Tahoma', 'Arial', 'Noto Sans Arabic', sans-serif; font-size: 8.8pt; line-height: 1.5; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .statement-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1.5px solid #711612; }
+    .brand-name { margin: 0; font-size: 16pt; font-weight: 800; color: #711612; }
+    .statement-title { margin: 4px 0 0 0; font-size: 10.5pt; font-weight: 600; color: #374151; letter-spacing: 0.6px; text-transform: uppercase; }
+    .meta-table { border-collapse: collapse; font-size: 8pt; }
+    .meta-table td { padding: 1.5px 0; border: none; }
+    .meta-k { color: #6b7280; font-weight: 600; padding-right: 12px; white-space: nowrap; }
+    .meta-v { color: #111827; font-weight: 700; text-align: right; white-space: nowrap; }
+    .summary-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+    .summary-box { background: #fff; border: 1px solid #d1d5db; border-radius: 4px; padding: 9px 11px; }
+    .summary-box.closing { border-top: 2px solid #711612; }
+    .summary-label { font-size: 7pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: #6b7280; margin-bottom: 4px; }
+    .summary-box.closing .summary-label, .summary-box.closing .summary-value { color: #711612; }
+    .summary-value { font-family: 'Consolas', monospace; font-size: 9.5pt; font-weight: 800; white-space: nowrap; }
+    .section-title { font-size: 9.2pt; font-weight: 800; color: #711612; text-transform: uppercase; letter-spacing: 0.4px; margin: 14px 0 6px 0; }
+    table.ledger { width: 100%; border-collapse: collapse; font-size: 8.2pt; margin-bottom: 12px; }
+    table.ledger thead { display: table-header-group; }
+    table.ledger tr { break-inside: avoid; page-break-inside: avoid; }
+    table.ledger th { background: #fff; color: #711612; font-size: 7.2pt; font-weight: 800; text-transform: uppercase; padding: 6px; text-align: left; border-top: 1px solid #d1d5db; border-bottom: 1.5px solid #711612; }
+    table.ledger th.col-num, table.ledger td.col-num { text-align: right; font-family: 'Consolas', monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    table.ledger td { padding: 6px; border-bottom: 1px solid #e5e7eb; }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .amt-neg { color: #991b1b; }
+    tr.empty-row td { text-align: center; color: #6b7280; padding: 14px; font-style: italic; }
+  </style>
+</head>
+<body>
+  <header class="statement-header">
+    <div>
+      <h1 class="brand-name">Order Center ERP</h1>
+      <div class="statement-title">Financial Analytics &amp; Income / Expense Report</div>
+    </div>
+    <table class="meta-table">
+      <tr><td class="meta-k">Reporting Currency</td><td class="meta-v">IQD</td></tr>
+      <tr><td class="meta-k">Total Transactions</td><td class="meta-v">${txs.length.toLocaleString('en-US')}</td></tr>
+      <tr><td class="meta-k">Generated Date</td><td class="meta-v">${escapeHtml(generatedAt)}</td></tr>
+      <tr><td class="meta-k">Prepared By</td><td class="meta-v">${escapeHtml(generatedBy || 'Authorized User')}</td></tr>
+    </table>
+  </header>
+
+  <section class="summary-grid">
+    <div class="summary-box closing"><div class="summary-label">Total Liquidity</div><div class="summary-value">${escapeHtml(formatIqdSigned(totalLiquidity))}</div></div>
+    <div class="summary-box"><div class="summary-label">Total Revenue</div><div class="summary-value">${escapeHtml(formatIqdSigned(totalRevenue))}</div></div>
+    <div class="summary-box"><div class="summary-label">Total Expenses</div><div class="summary-value">${escapeHtml(formatIqdSigned(totalExpenses))}</div></div>
+    <div class="summary-box"><div class="summary-label">Net Profit / Loss</div><div class="summary-value ${netProfit < 0 ? 'amt-neg' : ''}">${escapeHtml(formatIqdSigned(netProfit))}</div></div>
+  </section>
+
+  <div class="section-title">Treasury Liquidity by Account</div>
+  <table class="ledger">
+    <thead><tr><th>Account</th><th class="col-num">Currency</th><th class="col-num">Share</th><th class="col-num">Current Balance</th></tr></thead>
+    <tbody>${accountRows}</tbody>
+  </table>
+
+  <div class="two-col">
+    <div>
+      <div class="section-title">Revenue by Category</div>
+      <table class="ledger">
+        <thead><tr><th>Category</th><th class="col-num">Share</th><th class="col-num">Total</th></tr></thead>
+        <tbody>${catRows(incomeCats, totalRevenue)}</tbody>
+      </table>
+    </div>
+    <div>
+      <div class="section-title">Expenses &amp; Drawings by Category</div>
+      <table class="ledger">
+        <thead><tr><th>Category</th><th class="col-num">Share</th><th class="col-num">Total</th></tr></thead>
+        <tbody>${catRows(expenseCats, totalExpenses)}</tbody>
+      </table>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+async function renderAnalyticsReportPdf(erpDb, options = {}) {
+  const html = buildAnalyticsReportHtml(erpDb, options);
+  return renderHtmlToPdf(html, { footerTitle: 'Financial Analytics Report' });
 }
 
 async function closePdfBrowser() {
+  if (idleCloseTimer) {
+    clearTimeout(idleCloseTimer);
+    idleCloseTimer = null;
+  }
   if (sharedBrowser) {
-    try { await sharedBrowser.close(); } catch (_) {}
+    const b = sharedBrowser;
     sharedBrowser = null;
+    try { await b.close(); } catch (_) {}
   }
 }
 
 module.exports = {
   ACCOUNT_META,
   BUSINESS_TIMEZONE,
+  resolveBrowserExecutable,
+  getPdfHealth,
   buildAccountStatement,
   buildStatementHtml,
+  renderHtmlToPdf,
   renderStatementPdf,
+  buildPartnersReportHtml,
+  renderPartnersReportPdf,
+  buildAnalyticsReportHtml,
+  renderAnalyticsReportPdf,
   closePdfBrowser
 };

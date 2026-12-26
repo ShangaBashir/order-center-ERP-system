@@ -849,10 +849,27 @@ function createWhatsAppService(erpDb, options = {}) {
       UNIQUE(idempotency_key, recipient_user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS whatsapp_auth_state (
+      key TEXT PRIMARY KEY,
+      value_enc TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_wa_notif_created ON whatsapp_notifications(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_wa_notif_status ON whatsapp_notifications(delivery_status);
     CREATE INDEX IF NOT EXISTS idx_wa_notif_event ON whatsapp_notifications(event_id);
   `);
+
+  // Safe idempotent column migrations (preserves all existing config, recipients, and notification history)
+  try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN manual_disconnect INTEGER NOT NULL DEFAULT 0"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN connection_status TEXT NOT NULL DEFAULT 'disconnected'"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN last_connected_at TEXT DEFAULT ''"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN last_disconnected_at TEXT DEFAULT ''"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN last_health_check_at TEXT DEFAULT ''"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN reconnect_attempts INTEGER NOT NULL DEFAULT 0"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_notifications ADD COLUMN next_retry_at TEXT DEFAULT ''"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_notifications ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 5"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_notifications ADD COLUMN updated_at TEXT DEFAULT ''"); } catch (_) {}
 
   // Seed default single config row (disconnected until verified with provider)
   const existingCfg = sqlite.prepare('SELECT id, provider, phone_number_id, access_token_enc FROM whatsapp_config WHERE id = 1').get();
@@ -870,14 +887,29 @@ function createWhatsAppService(erpDb, options = {}) {
   }
 
   // ==========================================
-  // LIVE WHATSAPP QR / LINKED DEVICE SESSION (BAILEYS)
+  // PERSISTENT ENCRYPTED SQLITE AUTH & 24/7 CONNECTION MANAGER (BAILEYS)
   // ==========================================
-  const sessionDir = path.join(dataDir, 'whatsapp_session');
+  const legacySessionDir = options.sessionDir || path.join(dataDir, 'whatsapp_session');
+  let baileysLoader = options.baileysLoader || (() => import('@whiskeysockets/baileys'));
+  const healthIntervalMs = Number(options.healthIntervalMs) || 30000;
+  const queueIntervalMs = Number(options.queueIntervalMs) || 15000;
+  const reconnectBaseMs = Number(options.reconnectBaseMs) || 2000;
+  const reconnectMaxMs = Number(options.reconnectMaxMs) || 60000;
+
   let activeSock = null;
+  let socketGeneration = 0;
+  let connectInFlight = null;
   let reconnectTimer = null;
-  let manualDisconnect = false;
+  let healthTimer = null;
+  let queueTimer = null;
+  let queueProcessing = false;
+  let isShuttingDown = false;
+  let reconnectAttempts = 0;
+  let consecutiveBadSession = 0;
+  let lastSocketActivityAt = 0;
+
   let qrState = {
-    status: 'disconnected', // 'disconnected' | 'connecting' | 'qr_ready' | 'connected'
+    status: 'disconnected', // 'disconnected' | 'connecting' | 'reconnecting' | 'qr_ready' | 'connected' | 'auth_required'
     qrDataUrl: '',
     qrUpdatedAt: '',
     pairingCode: '',
@@ -886,18 +918,190 @@ function createWhatsAppService(erpDb, options = {}) {
     error: ''
   };
 
+  function isManualDisconnected() {
+    const row = sqlite.prepare('SELECT manual_disconnect FROM whatsapp_config WHERE id = 1').get();
+    return Boolean(row && Number(row.manual_disconnect) === 1);
+  }
+
+  function setManualDisconnectFlag(flag) {
+    sqlite.prepare('UPDATE whatsapp_config SET manual_disconnect = ?, updated_at = ? WHERE id = 1')
+      .run(flag ? 1 : 0, new Date().toISOString());
+  }
+
+  function updateConfigStatusFields({
+    connected,
+    connectionStatus,
+    verifiedName,
+    verifiedDisplayPhone,
+    lastConnectedAt,
+    lastDisconnectedAt,
+    lastHealthCheckAt,
+    lastVerifiedAt,
+    lastError,
+    reconnectCount
+  } = {}) {
+    const sets = ['updated_at = ?'];
+    const params = [new Date().toISOString()];
+    if (connected !== undefined) { sets.push('connected = ?'); params.push(connected ? 1 : 0); }
+    if (connectionStatus !== undefined) { sets.push('connection_status = ?'); params.push(String(connectionStatus)); }
+    if (verifiedName !== undefined) { sets.push('verified_name = ?'); params.push(String(verifiedName)); }
+    if (verifiedDisplayPhone !== undefined) { sets.push('verified_display_phone = ?'); params.push(String(verifiedDisplayPhone)); }
+    if (lastConnectedAt !== undefined) { sets.push('last_connected_at = ?'); params.push(String(lastConnectedAt)); }
+    if (lastDisconnectedAt !== undefined) { sets.push('last_disconnected_at = ?'); params.push(String(lastDisconnectedAt)); }
+    if (lastHealthCheckAt !== undefined) { sets.push('last_health_check_at = ?'); params.push(String(lastHealthCheckAt)); }
+    if (lastVerifiedAt !== undefined) { sets.push('last_verified_at = ?'); params.push(String(lastVerifiedAt)); }
+    if (lastError !== undefined) { sets.push('last_error = ?'); params.push(String(lastError)); }
+    if (reconnectCount !== undefined) { sets.push('reconnect_attempts = ?'); params.push(Number(reconnectCount) || 0); }
+    sqlite.prepare(`UPDATE whatsapp_config SET ${sets.join(', ')} WHERE id = 1`).run(...params);
+  }
+
+  function hasSavedEncryptedSession() {
+    const row = sqlite.prepare("SELECT key FROM whatsapp_auth_state WHERE key = 'creds'").get();
+    return Boolean(row);
+  }
+
   function hasSavedQrSession() {
-    return fs.existsSync(path.join(sessionDir, 'creds.json'));
+    return hasSavedEncryptedSession() || fs.existsSync(path.join(legacySessionDir, 'creds.json'));
   }
 
   function clearSavedQrSession() {
     try {
-      if (fs.existsSync(sessionDir)) {
-        fs.rmSync(sessionDir, { recursive: true, force: true });
+      sqlite.prepare('DELETE FROM whatsapp_auth_state').run();
+    } catch (e) {
+      console.warn('[WhatsApp] Could not clear encrypted auth state:', e.message);
+    }
+    try {
+      if (fs.existsSync(legacySessionDir)) {
+        fs.rmSync(legacySessionDir, { recursive: true, force: true });
       }
     } catch (e) {
-      console.warn('[WhatsApp] Could not clean session dir:', e.message);
+      console.warn('[WhatsApp] Could not clean legacy session dir:', e.message);
     }
+  }
+
+  // Seamless one-time migration from legacy plaintext multi-file session -> AES-256-GCM encrypted SQLite auth state
+  function migrateLegacyFileSessionIfPresent() {
+    if (hasSavedEncryptedSession()) return true;
+    const legacyCredsPath = path.join(legacySessionDir, 'creds.json');
+    if (!fs.existsSync(legacyCredsPath)) {
+      // Clean up orphaned legacy files left behind without creds.json (fixes stale 3,000+ file clutter)
+      if (fs.existsSync(legacySessionDir)) {
+        try {
+          fs.rmSync(legacySessionDir, { recursive: true, force: true });
+          console.log('[WhatsApp] Cleaned up orphaned legacy session directory (missing creds.json).');
+        } catch (_) {}
+      }
+      return false;
+    }
+
+    try {
+      const files = fs.readdirSync(legacySessionDir);
+      const now = new Date().toISOString();
+      const upsert = sqlite.prepare(`
+        INSERT INTO whatsapp_auth_state (key, value_enc, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at
+      `);
+      sqlite.exec('BEGIN IMMEDIATE');
+      try {
+        for (const f of files) {
+          if (!f.endsWith('.json')) continue;
+          const full = path.join(legacySessionDir, f);
+          const raw = fs.readFileSync(full, 'utf8');
+          const keyName = f === 'creds.json' ? 'creds' : `key:${f.slice(0, -5)}`;
+          upsert.run(keyName, encryptSecret(raw), now);
+        }
+        sqlite.exec('COMMIT');
+      } catch (innerErr) {
+        try { sqlite.exec('ROLLBACK'); } catch (_) {}
+        throw innerErr;
+      }
+      try { fs.rmSync(legacySessionDir, { recursive: true, force: true }); } catch (_) {}
+      console.log('[WhatsApp] Migrated legacy session into encrypted SQLite auth store.');
+      return true;
+    } catch (err) {
+      console.warn('[WhatsApp] Legacy session migration warning:', err.message);
+      return false;
+    }
+  }
+
+  // Encrypted, atomic SQLite auth state adapter for Baileys v7
+  function useEncryptedSqliteAuthState(baileys) {
+    const { BufferJSON, initAuthCreds, proto } = baileys;
+    const getStmt = sqlite.prepare('SELECT value_enc FROM whatsapp_auth_state WHERE key = ?');
+    const upsertStmt = sqlite.prepare(`
+      INSERT INTO whatsapp_auth_state (key, value_enc, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at
+    `);
+    const deleteStmt = sqlite.prepare('DELETE FROM whatsapp_auth_state WHERE key = ?');
+
+    const readEncrypted = (key) => {
+      const row = getStmt.get(key);
+      if (!row || !row.value_enc) return null;
+      const plain = decryptSecret(row.value_enc);
+      if (!plain) return null;
+      try {
+        return JSON.parse(plain, BufferJSON.reviver);
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const writeEncrypted = (key, data) => {
+      const jsonStr = JSON.stringify(data, BufferJSON.replacer);
+      upsertStmt.run(key, encryptSecret(jsonStr), new Date().toISOString());
+    };
+
+    let creds = readEncrypted('creds');
+    if (!creds) {
+      creds = initAuthCreds();
+    }
+
+    return {
+      state: {
+        creds,
+        keys: {
+          get: async (type, ids) => {
+            const out = {};
+            for (const id of ids) {
+              let value = readEncrypted(`key:${type}-${id}`);
+              if (type === 'app-state-sync-key' && value && proto && proto.Message && proto.Message.AppStateSyncKeyData) {
+                value = proto.Message.AppStateSyncKeyData.fromObject(value);
+              }
+              out[id] = value;
+            }
+            return out;
+          },
+          set: async (data) => {
+            const now = new Date().toISOString();
+            sqlite.exec('BEGIN IMMEDIATE');
+            try {
+              for (const category of Object.keys(data || {})) {
+                const entries = data[category] || {};
+                for (const id of Object.keys(entries)) {
+                  const value = entries[id];
+                  const dbKey = `key:${category}-${id}`;
+                  if (value === null || value === undefined) {
+                    deleteStmt.run(dbKey);
+                  } else {
+                    const jsonStr = JSON.stringify(value, BufferJSON.replacer);
+                    upsertStmt.run(dbKey, encryptSecret(jsonStr), now);
+                  }
+                }
+              }
+              sqlite.exec('COMMIT');
+            } catch (err) {
+              try { sqlite.exec('ROLLBACK'); } catch (_) {}
+              throw err;
+            }
+          }
+        }
+      },
+      saveCreds: async () => {
+        writeEncrypted('creds', creds);
+      }
+    };
   }
 
   function extractJidPhone(jid) {
@@ -906,235 +1110,502 @@ function createWhatsAppService(erpDb, options = {}) {
     return digits ? `+${digits}` : '';
   }
 
-  function stopActiveSocket() {
+  function clearReconnectTimer() {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+  }
+
+  function stopActiveSocket() {
+    clearReconnectTimer();
+    socketGeneration++;
     if (activeSock) {
-      try { activeSock.ev.removeAllListeners(); } catch (_) {}
-      try { activeSock.ws?.close?.(); } catch (_) {}
-      try { activeSock.end?.(undefined); } catch (_) {}
+      const s = activeSock;
       activeSock = null;
+      try { s.ev.removeAllListeners(); } catch (_) {}
+      try { s.ws?.close?.(); } catch (_) {}
+      try { s.end?.(undefined); } catch (_) {}
     }
   }
 
-  async function startQrConnection({ usePairingPhone = '', resetSession = false } = {}) {
-    manualDisconnect = false;
-    stopActiveSocket();
+  function computeBackoffDelayMs(attempt, { fast = false } = {}) {
+    if (fast) return Math.min(1500, reconnectBaseMs);
+    const exp = Math.min(reconnectMaxMs, reconnectBaseMs * Math.pow(2, Math.max(0, attempt - 1)));
+    // Add +/- 25% jitter to prevent thundering-herd retries
+    const jitterFactor = 0.75 + (Math.random() * 0.5);
+    return Math.round(exp * jitterFactor);
+  }
 
-    if (resetSession) {
-      clearSavedQrSession();
-    }
-    if (!fs.existsSync(sessionDir)) {
-      fs.mkdirSync(sessionDir, { recursive: true });
-    }
-
-    const now = new Date().toISOString();
-    sqlite.prepare("UPDATE whatsapp_config SET provider = 'whatsapp_qr', connected = 0, last_error = '', updated_at = ? WHERE id = 1").run(now);
+  function scheduleReconnect({ reason = '', fast = false } = {}) {
+    if (isShuttingDown || isManualDisconnected()) return;
+    if (!hasSavedEncryptedSession()) return;
+    clearReconnectTimer();
+    reconnectAttempts += 1;
+    const delayMs = computeBackoffDelayMs(reconnectAttempts, { fast });
+    const statusMsg = reason || `Temporary disconnection — reconnecting automatically (attempt #${reconnectAttempts})...`;
     qrState = {
-      status: 'connecting',
+      ...qrState,
+      status: 'reconnecting',
       qrDataUrl: '',
-      qrUpdatedAt: '',
       pairingCode: '',
-      linkedPhone: '',
-      linkedName: '',
-      error: ''
+      error: statusMsg
     };
-
-    try {
-      const baileys = await import('@whiskeysockets/baileys');
-      const makeWASocket = baileys.makeWASocket || baileys.default;
-      const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = baileys;
-
-      const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-      let version;
-      try {
-        const latest = await fetchLatestBaileysVersion();
-        version = latest.version;
-      } catch (_) {}
-
-      const sock = makeWASocket({
-        ...(version ? { version } : {}),
-        auth: state,
-        logger: pino({ level: 'silent' }),
-        browser: ['Order Center ERP', 'Chrome', '1.0.0'],
-        syncFullHistory: false,
-        markOnlineOnConnect: false,
-        connectTimeoutMs: 30000,
-        defaultQueryTimeoutMs: 30000
+    updateConfigStatusFields({
+      connected: false,
+      connectionStatus: 'reconnecting',
+      lastError: statusMsg,
+      reconnectCount: reconnectAttempts
+    });
+    console.log(`[WhatsApp] Scheduling automatic reconnect #${reconnectAttempts} in ${delayMs}ms (${reason || 'transient disconnect'})`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (isShuttingDown || isManualDisconnected()) return;
+      startQrConnection({ isAutoReconnect: true }).catch((e) => {
+        console.warn('[WhatsApp Auto-Reconnect Error]:', e.message);
+        scheduleReconnect({ reason: `Reconnect attempt failed: ${e.message}` });
       });
+    }, delayMs);
+  }
 
-      activeSock = sock;
-      sock.ev.on('creds.update', saveCreds);
+  function isSocketHealthy() {
+    if (!activeSock || qrState.status !== 'connected') return false;
+    const ws = activeSock.ws;
+    if (ws && typeof ws.readyState === 'number' && ws.readyState !== 1) {
+      return false;
+    }
+    return Boolean(activeSock.user);
+  }
 
-      // Listen for real WhatsApp delivery receipts (DELIVERY_ACK = 3, READ = 4)
-      sock.ev.on('messages.update', (updates) => {
-        if (!Array.isArray(updates)) return;
-        for (const u of updates) {
-          const msgId = u && u.key && u.key.id;
-          const st = u && u.update && u.update.status;
-          if (msgId && typeof st === 'number' && st >= 3) {
-            markProviderDelivered(msgId);
-          }
-        }
-      });
+  async function startQrConnection({ usePairingPhone = '', resetSession = false, isAutoReconnect = false } = {}) {
+    if (isShuttingDown) {
+      return { ok: false, error: 'Server is shutting down.', config: getPublicConfig() };
+    }
+    // Single-flight guard: prevent duplicate concurrent client instances!
+    if (connectInFlight) {
+      if (!resetSession && !usePairingPhone) {
+        return connectInFlight;
+      }
+      try { await connectInFlight; } catch (_) {}
+    }
 
-      // Optional 8-digit pairing code mode (WhatsApp -> Linked Devices -> Link with phone number)
-      if (usePairingPhone && !state.creds.registered) {
-        const digits = toMetaPhoneDigits(usePairingPhone);
-        if (digits) {
-          setTimeout(async () => {
-            if (activeSock !== sock || qrState.status === 'connected') return;
-            try {
-              const code = await sock.requestPairingCode(digits);
-              const formatted = String(code || '').replace(/[^A-Z0-9]/gi, '').replace(/^(.{4})(.{4})$/, '$1-$2');
-              qrState = { ...qrState, status: 'qr_ready', pairingCode: formatted, error: '' };
-            } catch (err) {
-              qrState = { ...qrState, error: `Could not request pairing code: ${err.message}` };
-            }
-          }, 2500);
-        }
+    const run = (async () => {
+      // Explicit administrator connect clears persisted manual_disconnect flag
+      if (!isAutoReconnect) {
+        setManualDisconnectFlag(false);
+        reconnectAttempts = 0;
+        consecutiveBadSession = 0;
+      } else if (isManualDisconnected()) {
+        return { ok: false, error: 'WhatsApp is manually disconnected by administrator.', config: getPublicConfig() };
       }
 
-      sock.ev.on('connection.update', async (update) => {
-        if (activeSock !== sock) return;
-        const { connection, lastDisconnect, qr } = update;
+      migrateLegacyFileSessionIfPresent();
+      stopActiveSocket();
 
-        if (qr) {
+      if (resetSession) {
+        clearSavedQrSession();
+      }
+
+      const myGen = ++socketGeneration;
+      const hasExistingCreds = hasSavedEncryptedSession();
+      const initialStatus = isAutoReconnect || hasExistingCreds ? 'reconnecting' : 'connecting';
+
+      updateConfigStatusFields({
+        connected: false,
+        connectionStatus: initialStatus,
+        lastError: isAutoReconnect ? (qrState.error || '') : '',
+        reconnectCount: reconnectAttempts
+      });
+      sqlite.prepare("UPDATE whatsapp_config SET provider = 'whatsapp_qr' WHERE id = 1").run();
+
+      qrState = {
+        status: initialStatus,
+        qrDataUrl: '',
+        qrUpdatedAt: '',
+        pairingCode: '',
+        linkedPhone: '',
+        linkedName: '',
+        error: isAutoReconnect ? (qrState.error || '') : ''
+      };
+
+      try {
+        const baileys = await baileysLoader();
+        const makeWASocket = baileys.makeWASocket || baileys.default;
+        const { DisconnectReason = {} } = baileys;
+        const { state, saveCreds } = useEncryptedSqliteAuthState(baileys);
+
+        let version;
+        if (typeof baileys.fetchLatestBaileysVersion === 'function') {
           try {
-            const dataUrl = await QRCode.toDataURL(qr, {
-              width: 280,
-              margin: 2,
-              color: { dark: '#111827', light: '#FFFFFF' }
-            });
+            const latest = await Promise.race([
+              baileys.fetchLatestBaileysVersion(),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('version fetch timeout')), 6000))
+            ]);
+            if (latest && latest.version) version = latest.version;
+          } catch (_) {
+            // Fall back to Baileys' bundled WA Web version when version endpoint is unreachable
+          }
+        }
+
+        if (myGen !== socketGeneration || isShuttingDown || isManualDisconnected()) {
+          return { ok: false, error: 'Connection superseded.', config: getPublicConfig() };
+        }
+
+        const sock = makeWASocket({
+          ...(version ? { version } : {}),
+          auth: state,
+          logger: pino({ level: 'silent' }),
+          browser: ['Order Center ERP', 'Chrome', '1.0.0'],
+          syncFullHistory: false,
+          markOnlineOnConnect: false,
+          keepAliveIntervalMs: 25000,
+          retryRequestDelayMs: 2000,
+          connectTimeoutMs: 30000,
+          defaultQueryTimeoutMs: 30000
+        });
+
+        activeSock = sock;
+        lastSocketActivityAt = Date.now();
+
+        sock.ev.on('creds.update', async () => {
+          lastSocketActivityAt = Date.now();
+          try {
+            await saveCreds();
+          } catch (err) {
+            console.error('[WhatsApp] Failed to persist encrypted creds:', err.message);
+          }
+        });
+
+        // Listen for real WhatsApp delivery receipts (DELIVERY_ACK = 3, READ = 4)
+        sock.ev.on('messages.update', (updates) => {
+          lastSocketActivityAt = Date.now();
+          if (!Array.isArray(updates)) return;
+          for (const u of updates) {
+            const msgId = u && u.key && u.key.id;
+            const st = u && u.update && u.update.status;
+            if (msgId && typeof st === 'number' && st >= 3) {
+              markProviderDelivered(msgId);
+            }
+          }
+        });
+
+        // Optional 8-digit pairing code mode (WhatsApp -> Linked Devices -> Link with phone number)
+        if (usePairingPhone && !state.creds.registered) {
+          const digits = toMetaPhoneDigits(usePairingPhone);
+          if (digits) {
+            setTimeout(async () => {
+              if (myGen !== socketGeneration || activeSock !== sock || qrState.status === 'connected') return;
+              try {
+                const code = await sock.requestPairingCode(digits);
+                const formatted = String(code || '').replace(/[^A-Z0-9]/gi, '').replace(/^(.{4})(.{4})$/, '$1-$2');
+                qrState = { ...qrState, status: 'qr_ready', pairingCode: formatted, error: '' };
+              } catch (err) {
+                qrState = { ...qrState, error: `Could not request pairing code: ${err.message}` };
+              }
+            }, 2500);
+          }
+        }
+
+        sock.ev.on('connection.update', async (update) => {
+          if (myGen !== socketGeneration || activeSock !== sock) return;
+          lastSocketActivityAt = Date.now();
+          const { connection, lastDisconnect, qr } = update || {};
+
+          if (qr) {
+            try {
+              const dataUrl = await QRCode.toDataURL(qr, {
+                width: 280,
+                margin: 2,
+                color: { dark: '#111827', light: '#FFFFFF' }
+              });
+              qrState = {
+                ...qrState,
+                status: 'qr_ready',
+                qrDataUrl: dataUrl,
+                qrUpdatedAt: new Date().toISOString(),
+                error: ''
+              };
+              updateConfigStatusFields({ connected: false, connectionStatus: 'auth_required' });
+            } catch (err) {
+              qrState = { ...qrState, error: `QR render error: ${err.message}` };
+            }
+          }
+
+          if (connection === 'open') {
+            reconnectAttempts = 0;
+            consecutiveBadSession = 0;
+            clearReconnectTimer();
+            try { await saveCreds(); } catch (_) {}
+
+            const linkedPhone = extractJidPhone(sock.user && sock.user.id);
+            const linkedName = (sock.user && sock.user.name) || 'WhatsApp Linked Device';
+            const ts = new Date().toISOString();
             qrState = {
-              ...qrState,
-              status: 'qr_ready',
-              qrDataUrl: dataUrl,
-              qrUpdatedAt: new Date().toISOString(),
+              status: 'connected',
+              qrDataUrl: '',
+              qrUpdatedAt: '',
+              pairingCode: '',
+              linkedPhone,
+              linkedName,
               error: ''
             };
-          } catch (err) {
-            qrState = { ...qrState, error: `QR render error: ${err.message}` };
+            updateConfigStatusFields({
+              connected: true,
+              connectionStatus: 'connected',
+              verifiedName: linkedName,
+              verifiedDisplayPhone: linkedPhone,
+              lastVerifiedAt: ts,
+              lastConnectedAt: ts,
+              lastHealthCheckAt: ts,
+              lastError: '',
+              reconnectCount: 0
+            });
+            console.log(`[WhatsApp] Connected via Linked Device: ${linkedName} (${linkedPhone})`);
+
+            // Automatically drain any pending financial notifications queued while disconnected!
+            setTimeout(() => {
+              processPendingQueue().catch(e => console.warn('[WhatsApp Queue Drain Error]:', e.message));
+            }, 1500);
+          }
+
+          if (connection === 'close') {
+            const statusCode = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+              ? lastDisconnect.error.output.statusCode
+              : (lastDisconnect && lastDisconnect.error && lastDisconnect.error.statusCode) || null;
+            const errMsg = (lastDisconnect && lastDisconnect.error && lastDisconnect.error.message) || 'WhatsApp connection closed.';
+            const nowTs = new Date().toISOString();
+
+            const loggedOutCode = DisconnectReason.loggedOut || 401;
+            const forbiddenCode = DisconnectReason.forbidden || 403;
+            const multideviceCode = DisconnectReason.multideviceMismatch || 411;
+            const badSessionCode = DisconnectReason.badSession || 500;
+            const restartCode = DisconnectReason.restartRequired || 515;
+            const timedOutCode = DisconnectReason.timedOut || 408;
+
+            const isPermanentAuthRevoked =
+              statusCode === loggedOutCode ||
+              statusCode === forbiddenCode ||
+              statusCode === multideviceCode;
+
+            const isBadSession = statusCode === badSessionCode;
+            if (isBadSession) {
+              consecutiveBadSession += 1;
+            } else {
+              consecutiveBadSession = 0;
+            }
+
+            const isFatalAuth = isPermanentAuthRevoked || (isBadSession && consecutiveBadSession >= 3);
+            const isRestartRequired = statusCode === restartCode;
+            const isQrTimedOut = (statusCode === timedOutCode || /QR refs attempts ended/i.test(errMsg)) && !state.creds.registered && !hasSavedEncryptedSession();
+
+            activeSock = null;
+
+            if (isShuttingDown || isManualDisconnected()) {
+              clearReconnectTimer();
+              qrState = {
+                status: 'disconnected',
+                qrDataUrl: '',
+                qrUpdatedAt: '',
+                pairingCode: '',
+                linkedPhone: '',
+                linkedName: '',
+                error: ''
+              };
+              updateConfigStatusFields({
+                connected: false,
+                connectionStatus: 'disconnected',
+                lastDisconnectedAt: nowTs,
+                reconnectCount: 0
+              });
+              return;
+            }
+
+            if (isFatalAuth) {
+              clearSavedQrSession();
+              clearReconnectTimer();
+              const authMsg = statusCode === loggedOutCode
+                ? 'WhatsApp authentication was revoked or logged out from the linked mobile device. Scan a new QR code to reconnect.'
+                : `WhatsApp session requires re-authentication (code ${statusCode || 'auth'}). Scan a new QR code to reconnect.`;
+              qrState = {
+                status: 'auth_required',
+                qrDataUrl: '',
+                qrUpdatedAt: '',
+                pairingCode: '',
+                linkedPhone: '',
+                linkedName: '',
+                error: authMsg
+              };
+              updateConfigStatusFields({
+                connected: false,
+                connectionStatus: 'auth_required',
+                verifiedName: '',
+                verifiedDisplayPhone: '',
+                lastDisconnectedAt: nowTs,
+                lastError: authMsg,
+                reconnectCount: 0
+              });
+              console.warn(`[WhatsApp] Permanent auth failure (${statusCode}): ${authMsg}`);
+              return;
+            }
+
+            if (isQrTimedOut) {
+              clearReconnectTimer();
+              const timeoutMsg = 'QR code expired before scanning. Click "Connect via QR Code" to generate a new QR code.';
+              qrState = {
+                status: 'disconnected',
+                qrDataUrl: '',
+                qrUpdatedAt: '',
+                pairingCode: '',
+                linkedPhone: '',
+                linkedName: '',
+                error: timeoutMsg
+              };
+              updateConfigStatusFields({
+                connected: false,
+                connectionStatus: 'disconnected',
+                lastDisconnectedAt: nowTs,
+                lastError: timeoutMsg
+              });
+              return;
+            }
+
+            // Recoverable disconnect (515 restartRequired, 408/428/440/503, network outage, idle timeout)
+            if (isRestartRequired || state.creds.registered || hasSavedEncryptedSession()) {
+              updateConfigStatusFields({ lastDisconnectedAt: nowTs });
+              scheduleReconnect({
+                reason: isRestartRequired ? 'Completing WhatsApp handshake...' : `Connection interrupted (${statusCode || errMsg}) — reconnecting automatically...`,
+                fast: isRestartRequired
+              });
+            } else {
+              clearReconnectTimer();
+              qrState = {
+                status: 'disconnected',
+                qrDataUrl: '',
+                qrUpdatedAt: '',
+                pairingCode: '',
+                linkedPhone: '',
+                linkedName: '',
+                error: errMsg
+              };
+              updateConfigStatusFields({
+                connected: false,
+                connectionStatus: 'disconnected',
+                lastDisconnectedAt: nowTs,
+                lastError: errMsg
+              });
+            }
+          }
+        });
+
+        // For interactive QR calls, wait briefly (up to 4s) so QR or open status is ready in the HTTP response
+        if (!isAutoReconnect) {
+          const waitStart = Date.now();
+          while (Date.now() - waitStart < 4000) {
+            if (qrState.qrDataUrl || qrState.pairingCode || qrState.status === 'connected' || qrState.status === 'auth_required' || qrState.error) break;
+            await new Promise(r => setTimeout(r, 200));
           }
         }
 
-        if (connection === 'open') {
-          const linkedPhone = extractJidPhone(sock.user && sock.user.id);
-          const linkedName = (sock.user && sock.user.name) || 'WhatsApp Linked Device';
-          const ts = new Date().toISOString();
-          qrState = {
-            status: 'connected',
-            qrDataUrl: '',
-            qrUpdatedAt: '',
-            pairingCode: '',
-            linkedPhone,
-            linkedName,
-            error: ''
-          };
-          sqlite.prepare(`
-            UPDATE whatsapp_config
-            SET provider = 'whatsapp_qr', connected = 1, verified_name = ?, verified_display_phone = ?,
-                last_verified_at = ?, last_error = '', updated_at = ?
-            WHERE id = 1
-          `).run(linkedName, linkedPhone, ts, ts);
-          console.log(`[WhatsApp] Connected via Linked Device: ${linkedName} (${linkedPhone})`);
+        return { ok: true, config: getPublicConfig() };
+      } catch (err) {
+        const msg = `Could not connect to WhatsApp: ${err.message}`;
+        // CRITICAL FIX: if a valid saved session exists and admin did not manually disconnect,
+        // keep auto-reconnecting with exponential backoff instead of dying permanently!
+        if (!isShuttingDown && !isManualDisconnected() && hasSavedEncryptedSession()) {
+          scheduleReconnect({ reason: msg });
+        } else {
+          qrState = { status: 'disconnected', qrDataUrl: '', qrUpdatedAt: '', pairingCode: '', linkedPhone: '', linkedName: '', error: msg };
+          updateConfigStatusFields({ connected: false, connectionStatus: 'disconnected', lastError: msg });
         }
-
-        if (connection === 'close') {
-          const statusCode = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
-            ? lastDisconnect.error.output.statusCode
-            : null;
-          const errMsg = (lastDisconnect && lastDisconnect.error && lastDisconnect.error.message) || 'WhatsApp connection closed.';
-          const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
-          const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
-          const isQrTimedOut = statusCode === DisconnectReason.timedOut || statusCode === 408 || /QR refs attempts ended/i.test(errMsg);
-
-          if (manualDisconnect || isLoggedOut) {
-            if (isLoggedOut) clearSavedQrSession();
-            stopActiveSocket();
-            qrState = {
-              status: 'disconnected',
-              qrDataUrl: '',
-              qrUpdatedAt: '',
-              pairingCode: '',
-              linkedPhone: '',
-              linkedName: '',
-              error: isLoggedOut ? 'WhatsApp session was logged out from your phone. Scan a new QR code to reconnect.' : ''
-            };
-            sqlite.prepare("UPDATE whatsapp_config SET connected = 0, verified_name = '', verified_display_phone = '', last_error = ?, updated_at = ? WHERE id = 1")
-              .run(qrState.error, new Date().toISOString());
-            return;
-          }
-
-          if (isQrTimedOut && !state.creds.registered) {
-            stopActiveSocket();
-            const timeoutMsg = 'QR code expired before scanning. Click "Connect via QR Code" to generate a new QR code.';
-            qrState = {
-              status: 'disconnected',
-              qrDataUrl: '',
-              qrUpdatedAt: '',
-              pairingCode: '',
-              linkedPhone: '',
-              linkedName: '',
-              error: timeoutMsg
-            };
-            sqlite.prepare('UPDATE whatsapp_config SET connected = 0, last_error = ?, updated_at = ? WHERE id = 1')
-              .run(timeoutMsg, new Date().toISOString());
-            return;
-          }
-
-          // Auto-reconnect on 515 (standard right after scanning QR) or transient disconnects of an already-paired session
-          if (isRestartRequired || state.creds.registered) {
-            qrState = { ...qrState, status: 'connecting', qrDataUrl: '', error: '' };
-            sqlite.prepare('UPDATE whatsapp_config SET connected = 0, updated_at = ? WHERE id = 1').run(new Date().toISOString());
-            reconnectTimer = setTimeout(() => {
-              if (!manualDisconnect) {
-                startQrConnection().catch(e => console.error('[WhatsApp Reconnect Error]:', e.message));
-              }
-            }, isRestartRequired ? 1200 : 4000);
-          } else {
-            stopActiveSocket();
-            qrState = {
-              status: 'disconnected',
-              qrDataUrl: '',
-              qrUpdatedAt: '',
-              pairingCode: '',
-              linkedPhone: '',
-              linkedName: '',
-              error: errMsg
-            };
-            sqlite.prepare('UPDATE whatsapp_config SET connected = 0, last_error = ?, updated_at = ? WHERE id = 1')
-              .run(errMsg, new Date().toISOString());
-          }
-        }
-      });
-
-      // Wait briefly (up to 4s) so the initial QR code or open status is often ready in the same HTTP response
-      const waitStart = Date.now();
-      while (Date.now() - waitStart < 4000) {
-        if (qrState.qrDataUrl || qrState.pairingCode || qrState.status === 'connected' || qrState.error) break;
-        await new Promise(r => setTimeout(r, 200));
+        return { ok: false, error: msg, config: getPublicConfig() };
       }
+    })();
 
-      return { ok: true, config: getPublicConfig() };
-    } catch (err) {
-      const msg = `Could not start WhatsApp QR session: ${err.message}`;
-      qrState = { status: 'disconnected', qrDataUrl: '', qrUpdatedAt: '', pairingCode: '', linkedPhone: '', linkedName: '', error: msg };
-      sqlite.prepare('UPDATE whatsapp_config SET connected = 0, last_error = ?, updated_at = ? WHERE id = 1')
-        .run(msg, new Date().toISOString());
-      return { ok: false, error: msg, config: getPublicConfig() };
+    connectInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (connectInFlight === run) connectInFlight = null;
     }
   }
 
-  // Auto-restore an already-linked QR session cleanly when the server boots
+  // Periodic backend connection health watchdog (independent of UI/browser/user login)
+  function runHealthCheck() {
+    if (isShuttingDown) return;
+    const raw = getRawConfig();
+    if ((raw.provider || 'whatsapp_qr') !== 'whatsapp_qr') return;
+
+    const nowTs = new Date().toISOString();
+    updateConfigStatusFields({ lastHealthCheckAt: nowTs });
+
+    if (isManualDisconnected()) return;
+
+    // Detect stale / dead WebSocket while state claims connected
+    if (qrState.status === 'connected') {
+      if (!isSocketHealthy()) {
+        console.warn('[WhatsApp Health] Detected stale/closed WebSocket while marked connected — triggering recovery.');
+        stopActiveSocket();
+        updateConfigStatusFields({ connected: false, lastDisconnectedAt: nowTs });
+        scheduleReconnect({ reason: 'Stale connection detected by health monitor — recovering...' });
+        return;
+      }
+      // Keep pending queue drained whenever healthy
+      processPendingQueue().catch(() => {});
+      return;
+    }
+
+    // Self-heal if saved session exists, not manually disconnected, not auth_required, and no active reconnect timer/attempt
+    if (hasSavedEncryptedSession() && qrState.status !== 'auth_required' && qrState.status !== 'qr_ready') {
+      if (!connectInFlight && !reconnectTimer && !activeSock) {
+        console.log('[WhatsApp Health] Saved session idle without active reconnect — initiating recovery.');
+        scheduleReconnect({ reason: 'Health monitor restoring saved session...' });
+      }
+    }
+  }
+
+  function startBackgroundMonitors() {
+    if (healthTimer) clearInterval(healthTimer);
+    if (queueTimer) clearInterval(queueTimer);
+
+    healthTimer = setInterval(() => {
+      try { runHealthCheck(); } catch (e) { console.warn('[WhatsApp Health Error]:', e.message); }
+    }, healthIntervalMs);
+    if (healthTimer.unref) healthTimer.unref();
+
+    queueTimer = setInterval(() => {
+      processPendingQueue().catch(e => console.warn('[WhatsApp Queue Error]:', e.message));
+    }, queueIntervalMs);
+    if (queueTimer.unref) queueTimer.unref();
+  }
+
+  function shutdown() {
+    isShuttingDown = true;
+    clearReconnectTimer();
+    if (healthTimer) { clearInterval(healthTimer); healthTimer = null; }
+    if (queueTimer) { clearInterval(queueTimer); queueTimer = null; }
+    // Gracefully close WebSocket WITHOUT logging out or wiping encrypted credentials
+    stopActiveSocket();
+  }
+
+  // Boot initialization: migrate legacy plaintext session -> encrypted SQLite, restore saved session respecting manual_disconnect
   if (!options.skipAutoConnect) {
-    const bootCfg = sqlite.prepare('SELECT provider FROM whatsapp_config WHERE id = 1').get();
-    if (bootCfg && bootCfg.provider === 'whatsapp_qr' && hasSavedQrSession()) {
-      setTimeout(() => {
-        startQrConnection().catch(err => console.warn('[WhatsApp Boot Restore]:', err.message));
-      }, 1500);
+    migrateLegacyFileSessionIfPresent();
+    startBackgroundMonitors();
+    const bootCfg = sqlite.prepare('SELECT provider, manual_disconnect, verified_display_phone FROM whatsapp_config WHERE id = 1').get();
+    if (bootCfg && (bootCfg.provider || 'whatsapp_qr') === 'whatsapp_qr') {
+      if (Number(bootCfg.manual_disconnect) === 1) {
+        qrState = { ...qrState, status: 'disconnected', error: '' };
+        updateConfigStatusFields({ connected: false, connectionStatus: 'disconnected' });
+        console.log('[WhatsApp] Manual disconnect preference persisted — staying disconnected until resumed by administrator.');
+      } else if (hasSavedEncryptedSession()) {
+        setTimeout(() => {
+          startQrConnection({ isAutoReconnect: true }).catch(err => console.warn('[WhatsApp Boot Restore]:', err.message));
+        }, 1200);
+      } else if (bootCfg.verified_display_phone) {
+        const msg = 'Saved WhatsApp session credentials were missing or revoked. Scan the QR code once to re-authenticate.';
+        qrState = { ...qrState, status: 'auth_required', error: msg };
+        updateConfigStatusFields({ connected: false, connectionStatus: 'auth_required', lastError: msg });
+      }
     }
   }
 
@@ -1185,7 +1656,7 @@ function createWhatsAppService(erpDb, options = {}) {
     return updated;
   }
 
-  // Safe frontend view (NEVER exposes accessToken!)
+  // Safe frontend view (NEVER exposes accessToken or encrypted auth credentials!)
   function getPublicConfig() {
     const raw = getRawConfig();
     const counts = sqlite.prepare(`
@@ -1194,13 +1665,26 @@ function createWhatsAppService(erpDb, options = {}) {
         SUM(CASE WHEN delivery_status = 'sent' THEN 1 ELSE 0 END) as sent,
         SUM(CASE WHEN delivery_status = 'delivered' THEN 1 ELSE 0 END) as delivered,
         SUM(CASE WHEN delivery_status = 'failed' THEN 1 ELSE 0 END) as failed,
-        SUM(CASE WHEN delivery_status = 'pending' THEN 1 ELSE 0 END) as pending
+        SUM(CASE WHEN delivery_status = 'pending' THEN 1 ELSE 0 END) as pending,
+        SUM(CASE WHEN delivery_status = 'sending' THEN 1 ELSE 0 END) as sending
       FROM whatsapp_notifications
     `).get();
     const provider = raw.provider || 'whatsapp_qr';
     const isConnected = provider === 'whatsapp_qr'
-      ? (qrState.status === 'connected' && Boolean(activeSock))
+      ? isSocketHealthy()
       : (raw.connected === 1 && Boolean(raw.phone_number_id) && Boolean(raw.accessToken));
+
+    let connectionStatus = 'disconnected';
+    if (provider === 'whatsapp_qr') {
+      if (isConnected) connectionStatus = 'connected';
+      else if (qrState.status === 'auth_required' || raw.connection_status === 'auth_required') connectionStatus = 'auth_required';
+      else if (qrState.status === 'reconnecting' || qrState.status === 'connecting' || Boolean(reconnectTimer)) connectionStatus = 'reconnecting';
+      else if (qrState.status === 'qr_ready') connectionStatus = 'auth_required';
+      else connectionStatus = 'disconnected';
+    } else {
+      connectionStatus = isConnected ? 'connected' : 'disconnected';
+    }
+
     return {
       provider,
       senderPhone: raw.sender_phone || DEFAULT_SENDER_PHONE,
@@ -1213,6 +1697,9 @@ function createWhatsAppService(erpDb, options = {}) {
       templateLang: raw.template_lang || 'en',
       hasAccessToken: Boolean(raw.accessToken),
       connected: isConnected,
+      connectionStatus, // 'connected' | 'reconnecting' | 'disconnected' | 'auth_required'
+      manualDisconnect: Number(raw.manual_disconnect) === 1,
+      reconnectAttempts: Number(reconnectAttempts || raw.reconnect_attempts || 0),
       qrStatus: provider === 'whatsapp_qr' ? qrState.status : 'disconnected',
       qrDataUrl: provider === 'whatsapp_qr' ? (qrState.qrDataUrl || '') : '',
       qrUpdatedAt: provider === 'whatsapp_qr' ? (qrState.qrUpdatedAt || '') : '',
@@ -1221,6 +1708,9 @@ function createWhatsAppService(erpDb, options = {}) {
       verifiedName: (provider === 'whatsapp_qr' && qrState.linkedName) ? qrState.linkedName : (raw.verified_name || ''),
       verifiedDisplayPhone: (provider === 'whatsapp_qr' && qrState.linkedPhone) ? qrState.linkedPhone : (raw.verified_display_phone || ''),
       lastVerifiedAt: raw.last_verified_at || '',
+      lastConnectedAt: raw.last_connected_at || raw.last_verified_at || '',
+      lastDisconnectedAt: raw.last_disconnected_at || '',
+      lastHealthCheckAt: raw.last_health_check_at || '',
       lastError: (provider === 'whatsapp_qr' && qrState.error) ? qrState.error : (raw.last_error || ''),
       updatedAt: raw.updated_at || '',
       stats: {
@@ -1228,7 +1718,8 @@ function createWhatsAppService(erpDb, options = {}) {
         sent: Number(counts.sent || 0),
         delivered: Number(counts.delivered || 0),
         failed: Number(counts.failed || 0),
-        pending: Number(counts.pending || 0)
+        pending: Number(counts.pending || 0),
+        sending: Number(counts.sending || 0)
       }
     };
   }
@@ -1266,7 +1757,7 @@ function createWhatsAppService(erpDb, options = {}) {
       credentialsChanged = true;
     }
     if (provider === 'meta_cloud_api' && activeSock) {
-      manualDisconnect = true;
+      setManualDisconnectFlag(true);
       stopActiveSocket();
       qrState = { status: 'disconnected', qrDataUrl: '', qrUpdatedAt: '', pairingCode: '', linkedPhone: '', linkedName: '', error: '' };
     }
@@ -1312,15 +1803,22 @@ function createWhatsAppService(erpDb, options = {}) {
     const now = new Date().toISOString();
 
     if ((cfg.provider || 'whatsapp_qr') === 'whatsapp_qr') {
-      if (qrState.status === 'connected' && activeSock && activeSock.user) {
+      if (isSocketHealthy()) {
         const linkedPhone = extractJidPhone(activeSock.user.id);
         const linkedName = activeSock.user.name || 'WhatsApp Linked Device';
         let warning = '';
         if (linkedPhone && cfg.sender_phone_e164 && linkedPhone !== cfg.sender_phone_e164) {
           warning = `Linked device phone (${linkedPhone}) differs from configured sender (${cfg.sender_phone_e164}). Messages will be sent from ${linkedPhone}.`;
         }
-        sqlite.prepare('UPDATE whatsapp_config SET connected = 1, verified_name = ?, verified_display_phone = ?, last_verified_at = ?, last_error = "", updated_at = ? WHERE id = 1')
-          .run(linkedName, linkedPhone, now, now);
+        updateConfigStatusFields({
+          connected: true,
+          connectionStatus: 'connected',
+          verifiedName: linkedName,
+          verifiedDisplayPhone: linkedPhone,
+          lastVerifiedAt: now,
+          lastHealthCheckAt: now,
+          lastError: ''
+        });
         return {
           ok: true,
           connected: true,
@@ -1330,8 +1828,12 @@ function createWhatsAppService(erpDb, options = {}) {
           config: getPublicConfig()
         };
       }
-      const msg = 'WhatsApp Linked Device is not connected yet. Click "Connect via QR Code" and scan with WhatsApp on 07511946651 (Linked Devices).';
-      sqlite.prepare('UPDATE whatsapp_config SET connected = 0, last_error = ?, updated_at = ? WHERE id = 1').run(msg, now);
+      const msg = qrState.status === 'reconnecting'
+        ? 'WhatsApp is currently reconnecting automatically using your saved session. Please wait a few seconds and check again.'
+        : hasSavedQrSession() && isManualDisconnected()
+          ? 'WhatsApp is manually disconnected. Click "Reconnect" to resume using your saved session.'
+          : 'WhatsApp Linked Device is not connected yet. Click "Connect via QR Code" and scan with WhatsApp on 07511946651 (Linked Devices).';
+      updateConfigStatusFields({ connected: false, lastError: msg });
       return { ok: false, connected: false, error: msg, config: getPublicConfig() };
     }
 
@@ -1393,18 +1895,32 @@ function createWhatsAppService(erpDb, options = {}) {
     }
   }
 
-  async function disconnect({ clearCredentials = false } = {}) {
+  // Manual Disconnect (default: pauses connection, stops auto-reconnect, persists preference, KEEPS encrypted session!)
+  // Logout / Unlink ({ unlink: true } or { clearCredentials: true }): revokes linked device & wipes stored credentials.
+  async function disconnect({ clearCredentials = false, unlink = false } = {}) {
     const now = new Date().toISOString();
-    manualDisconnect = true;
+    const shouldUnlink = Boolean(unlink || clearCredentials);
+    setManualDisconnectFlag(true);
+    reconnectAttempts = 0;
+    consecutiveBadSession = 0;
+
     if (activeSock) {
-      try {
-        if (qrState.status === 'connected') {
-          await activeSock.logout();
-        }
-      } catch (_) {}
+      if (shouldUnlink) {
+        try {
+          if (qrState.status === 'connected') {
+            await activeSock.logout();
+          }
+        } catch (_) {}
+      }
       stopActiveSocket();
+    } else {
+      clearReconnectTimer();
     }
-    clearSavedQrSession();
+
+    if (shouldUnlink) {
+      clearSavedQrSession();
+    }
+
     qrState = {
       status: 'disconnected',
       qrDataUrl: '',
@@ -1414,19 +1930,26 @@ function createWhatsAppService(erpDb, options = {}) {
       linkedName: '',
       error: ''
     };
-    if (clearCredentials) {
+
+    if (shouldUnlink) {
       sqlite.prepare(`
         UPDATE whatsapp_config
-        SET connected = 0, access_token_enc = '', phone_number_id = '', waba_id = '',
-            verified_name = '', verified_display_phone = '', last_verified_at = '', last_error = '', updated_at = ?
+        SET connected = 0, connection_status = 'disconnected', manual_disconnect = 1,
+            access_token_enc = CASE WHEN ? = 1 THEN '' ELSE access_token_enc END,
+            phone_number_id = CASE WHEN ? = 1 THEN '' ELSE phone_number_id END,
+            waba_id = CASE WHEN ? = 1 THEN '' ELSE waba_id END,
+            verified_name = '', verified_display_phone = '', last_verified_at = '',
+            last_disconnected_at = ?, last_error = '', reconnect_attempts = 0, updated_at = ?
         WHERE id = 1
-      `).run(now);
+      `).run(clearCredentials ? 1 : 0, clearCredentials ? 1 : 0, clearCredentials ? 1 : 0, now, now);
     } else {
+      // Pause/Disconnect only: preserve verified device metadata & encrypted session so Reconnect needs NO QR scan
       sqlite.prepare(`
         UPDATE whatsapp_config
-        SET connected = 0, verified_name = '', verified_display_phone = '', last_verified_at = '', last_error = '', updated_at = ?
+        SET connected = 0, connection_status = 'disconnected', manual_disconnect = 1,
+            last_disconnected_at = ?, last_error = '', reconnect_attempts = 0, updated_at = ?
         WHERE id = 1
-      `).run(now);
+      `).run(now, now);
     }
     return getPublicConfig();
   }
@@ -1550,10 +2073,13 @@ function createWhatsAppService(erpDb, options = {}) {
     }
 
     if ((cfg.provider || 'whatsapp_qr') === 'whatsapp_qr') {
-      if (qrState.status !== 'connected' || !activeSock) {
+      if (!isSocketHealthy()) {
         return {
           ok: false,
-          error: 'WhatsApp Linked Device is not connected. Open WhatsApp Settings, scan the QR code with 07511946651, then click Retry.'
+          transient: true,
+          error: qrState.status === 'reconnecting'
+            ? 'WhatsApp is reconnecting — message remains queued and will send automatically once restored.'
+            : 'WhatsApp Linked Device is not connected. Message is queued and will send automatically once connected.'
         };
       }
       try {
@@ -1562,7 +2088,7 @@ function createWhatsAppService(erpDb, options = {}) {
           const check = await activeSock.onWhatsApp(toDigits);
           if (Array.isArray(check) && check.length > 0) {
             if (!check[0].exists) {
-              return { ok: false, error: `Recipient number ${toE164} is not registered on WhatsApp.` };
+              return { ok: false, permanent: true, error: `Recipient number ${toE164} is not registered on WhatsApp.` };
             }
             if (check[0].jid) jid = check[0].jid;
           }
@@ -1570,16 +2096,23 @@ function createWhatsAppService(erpDb, options = {}) {
           // Fall back to standard JID if onWhatsApp lookup is temporarily unavailable
         }
         const sent = await activeSock.sendMessage(jid, { text: messageBody });
+        lastSocketActivityAt = Date.now();
         const providerMessageId = (sent && sent.key && sent.key.id) || '';
         return { ok: true, providerMessageId };
       } catch (err) {
-        return { ok: false, error: `WhatsApp send failed: ${err.message || err}` };
+        const msg = String(err && err.message ? err.message : err);
+        const isConnErr = /Connection Closed|not open|Stream Errored|timed out|ECONNRESET|socket/i.test(msg);
+        if (isConnErr && !isManualDisconnected() && hasSavedEncryptedSession()) {
+          runHealthCheck();
+        }
+        return { ok: false, transient: true, error: `WhatsApp send failed: ${msg}` };
       }
     }
 
     if (cfg.connected !== 1 || !cfg.phone_number_id || !cfg.accessToken) {
       return {
         ok: false,
+        transient: false,
         error: 'WhatsApp Business Cloud API is not connected. Verify sender connection in WhatsApp Settings, then retry.'
       };
     }
@@ -1735,33 +2268,164 @@ function createWhatsAppService(erpDb, options = {}) {
       return Promise.resolve([]);
     }
 
-    // Deliver asynchronously so failed delivery NEVER blocks or rolls back committed ERP transactions
-    return Promise.all(queued.map(async (item) => {
-      try {
-        const result = await sendViaProvider(item);
-        if (result.ok) {
-          sqlite.prepare(`
-            UPDATE whatsapp_notifications
-            SET delivery_status = 'sent', provider_message_id = ?, error_details = '', sent_at = ?
-            WHERE id = ?
-          `).run(result.providerMessageId || '', new Date().toISOString(), item.id);
-        } else {
-          sqlite.prepare(`
-            UPDATE whatsapp_notifications
-            SET delivery_status = 'failed', error_details = ?
-            WHERE id = ?
-          `).run(result.error || 'Unknown delivery error', item.id);
-        }
-        return { id: item.id, ...result };
-      } catch (err) {
-        sqlite.prepare(`
-          UPDATE whatsapp_notifications
-          SET delivery_status = 'failed', error_details = ?
-          WHERE id = ?
-        `).run(err.message || 'Delivery exception', item.id);
-        return { id: item.id, ok: false, error: err.message };
+    // Check if provider is currently ready to send; if QR mode is temporarily offline/reconnecting,
+    // keep rows safely in 'pending' so the background worker drains them automatically on reconnect!
+    const cfg = getRawConfig();
+    const isQrMode = (cfg.provider || 'whatsapp_qr') === 'whatsapp_qr';
+    if (isQrMode && !isSocketHealthy()) {
+      const waitNote = qrState.status === 'reconnecting'
+        ? 'Queued while WhatsApp is reconnecting — will send automatically once restored.'
+        : isManualDisconnected()
+          ? 'Queued while WhatsApp is manually disconnected — will send once reconnected.'
+          : 'Queued while WhatsApp is offline — will send automatically once connected.';
+      const noteStmt = sqlite.prepare("UPDATE whatsapp_notifications SET error_details = ?, updated_at = ? WHERE id = ? AND delivery_status = 'pending'");
+      const nowIso = new Date().toISOString();
+      for (const item of queued) {
+        noteStmt.run(waitNote, nowIso, item.id);
       }
-    }));
+      return Promise.resolve(queued.map(item => ({ id: item.id, ok: false, queued: true, status: 'pending', error: waitNote })));
+    }
+
+    // Immediately process the newly queued items via the atomic queue worker (non-blocking for ERP commits)
+    return processPendingQueue({ targetIds: queued.map(q => q.id) });
+  }
+
+  // ==========================================
+  // PERSISTENT NOTIFICATION QUEUE WORKER (PENDING -> SENDING -> SENT / FAILED)
+  // ==========================================
+  const QUEUE_RETRY_DELAYS_SEC = [10, 30, 90, 240, 600];
+
+  async function processPendingQueue({ targetIds = null } = {}) {
+    if (isShuttingDown || queueProcessing) return [];
+
+    const cfg = getRawConfig();
+    const isQrMode = (cfg.provider || 'whatsapp_qr') === 'whatsapp_qr';
+    if (isQrMode && !isSocketHealthy()) {
+      return [];
+    }
+
+    queueProcessing = true;
+    const results = [];
+    try {
+      const nowIso = new Date().toISOString();
+
+      // Crash recovery: reset any orphaned 'sending' rows older than 2 minutes without provider_message_id back to 'pending'
+      const staleCutoff = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+      sqlite.prepare(`
+        UPDATE whatsapp_notifications
+        SET delivery_status = 'pending', updated_at = ?
+        WHERE delivery_status = 'sending'
+          AND (provider_message_id = '' OR provider_message_id IS NULL)
+          AND (updated_at = '' OR updated_at <= ?)
+      `).run(nowIso, staleCutoff);
+
+      let dueRows;
+      if (Array.isArray(targetIds) && targetIds.length > 0) {
+        const placeholders = targetIds.map(() => '?').join(',');
+        dueRows = sqlite.prepare(`
+          SELECT * FROM whatsapp_notifications
+          WHERE id IN (${placeholders}) AND delivery_status = 'pending'
+          ORDER BY created_at ASC
+        `).all(...targetIds);
+      } else {
+        dueRows = sqlite.prepare(`
+          SELECT * FROM whatsapp_notifications
+          WHERE delivery_status = 'pending'
+            AND (next_retry_at = '' OR next_retry_at IS NULL OR next_retry_at <= ?)
+          ORDER BY created_at ASC
+          LIMIT 25
+        `).all(nowIso);
+      }
+
+      for (const row of dueRows) {
+        if (isShuttingDown) break;
+        if (isQrMode && !isSocketHealthy()) break;
+
+        // Re-verify recipient authorization before sending queued messages
+        const user = erpDb.getUserById(row.recipient_user_id);
+        if (!user || !user.active || !allowedCategoriesForRole(user.role).includes(row.category)) {
+          sqlite.prepare(`
+            UPDATE whatsapp_notifications
+            SET delivery_status = 'failed', error_details = ?, updated_at = ?
+            WHERE id = ? AND delivery_status = 'pending'
+          `).run('Recipient account is inactive or unauthorized for this category.', new Date().toISOString(), row.id);
+          continue;
+        }
+
+        // Atomic claim: pending -> sending (guarantees zero duplicate sends!)
+        const claimTs = new Date().toISOString();
+        const claim = sqlite.prepare(`
+          UPDATE whatsapp_notifications
+          SET delivery_status = 'sending', updated_at = ?
+          WHERE id = ? AND delivery_status = 'pending'
+        `).run(claimTs, row.id);
+        if (!claim || claim.changes === 0) continue;
+
+        let payloadMeta = {};
+        try { payloadMeta = JSON.parse(row.payload_json || '{}'); } catch (_) {}
+
+        try {
+          const result = await sendViaProvider({
+            toE164: row.recipient_phone,
+            messageBody: row.message_body,
+            payloadMeta
+          });
+
+          const doneTs = new Date().toISOString();
+          if (result.ok) {
+            sqlite.prepare(`
+              UPDATE whatsapp_notifications
+              SET delivery_status = 'sent', provider_message_id = ?, error_details = '', next_retry_at = '', sent_at = ?, updated_at = ?
+              WHERE id = ?
+            `).run(result.providerMessageId || '', doneTs, doneTs, row.id);
+            results.push({ id: row.id, ok: true, providerMessageId: result.providerMessageId || '' });
+          } else {
+            const nextCount = Number(row.retry_count || 0) + 1;
+            const maxRetries = Number(row.max_retries || 5);
+            const shouldRequeue = Boolean(result.transient && !result.permanent && nextCount < maxRetries);
+            if (shouldRequeue) {
+              const backoffSec = QUEUE_RETRY_DELAYS_SEC[Math.min(nextCount - 1, QUEUE_RETRY_DELAYS_SEC.length - 1)];
+              const nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+              sqlite.prepare(`
+                UPDATE whatsapp_notifications
+                SET delivery_status = 'pending', retry_count = ?, next_retry_at = ?, error_details = ?, updated_at = ?
+                WHERE id = ?
+              `).run(nextCount, nextRetryAt, result.error || 'Temporary delivery failure — scheduled for retry', doneTs, row.id);
+            } else {
+              sqlite.prepare(`
+                UPDATE whatsapp_notifications
+                SET delivery_status = 'failed', retry_count = ?, next_retry_at = '', error_details = ?, updated_at = ?
+                WHERE id = ?
+              `).run(result.permanent ? Number(row.retry_count || 0) : nextCount, result.error || 'Delivery failed', doneTs, row.id);
+            }
+            results.push({ id: row.id, ok: false, error: result.error || 'Delivery failed', requeued: shouldRequeue });
+          }
+        } catch (err) {
+          const doneTs = new Date().toISOString();
+          const nextCount = Number(row.retry_count || 0) + 1;
+          const maxRetries = Number(row.max_retries || 5);
+          if (nextCount < maxRetries) {
+            const backoffSec = QUEUE_RETRY_DELAYS_SEC[Math.min(nextCount - 1, QUEUE_RETRY_DELAYS_SEC.length - 1)];
+            const nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+            sqlite.prepare(`
+              UPDATE whatsapp_notifications
+              SET delivery_status = 'pending', retry_count = ?, next_retry_at = ?, error_details = ?, updated_at = ?
+              WHERE id = ?
+            `).run(nextCount, nextRetryAt, err.message || 'Delivery exception — scheduled for retry', doneTs, row.id);
+          } else {
+            sqlite.prepare(`
+              UPDATE whatsapp_notifications
+              SET delivery_status = 'failed', retry_count = ?, next_retry_at = '', error_details = ?, updated_at = ?
+              WHERE id = ?
+            `).run(nextCount, err.message || 'Delivery exception', doneTs, row.id);
+          }
+          results.push({ id: row.id, ok: false, error: err.message });
+        }
+      }
+    } finally {
+      queueProcessing = false;
+    }
+    return results;
   }
 
   // ==========================================
@@ -1796,12 +2460,12 @@ function createWhatsAppService(erpDb, options = {}) {
     // Atomic guard to prevent concurrent double-retry
     const lockRes = sqlite.prepare(`
       UPDATE whatsapp_notifications
-      SET delivery_status = 'pending', retry_count = retry_count + 1
-      WHERE id = ? AND delivery_status NOT IN ('sent', 'delivered')
-    `).run(notificationId);
+      SET delivery_status = 'sending', retry_count = retry_count + 1, next_retry_at = '', updated_at = ?
+      WHERE id = ? AND delivery_status NOT IN ('sent', 'delivered', 'sending')
+    `).run(new Date().toISOString(), notificationId);
 
     if (!lockRes || lockRes.changes === 0) {
-      const err = new Error('Notification was already delivered.');
+      const err = new Error('Notification was already delivered or is currently sending.');
       err.status = 409;
       throw err;
     }
@@ -1815,18 +2479,19 @@ function createWhatsAppService(erpDb, options = {}) {
       payloadMeta
     });
 
+    const doneTs = new Date().toISOString();
     if (result.ok) {
       sqlite.prepare(`
         UPDATE whatsapp_notifications
-        SET delivery_status = 'sent', provider_message_id = ?, error_details = '', sent_at = ?
+        SET delivery_status = 'sent', provider_message_id = ?, error_details = '', next_retry_at = '', sent_at = ?, updated_at = ?
         WHERE id = ?
-      `).run(result.providerMessageId || '', new Date().toISOString(), notificationId);
+      `).run(result.providerMessageId || '', doneTs, doneTs, notificationId);
     } else {
       sqlite.prepare(`
         UPDATE whatsapp_notifications
-        SET delivery_status = 'failed', error_details = ?
+        SET delivery_status = 'failed', error_details = ?, updated_at = ?
         WHERE id = ?
-      `).run(result.error || 'Retry failed', notificationId);
+      `).run(result.error || 'Retry failed', doneTs, notificationId);
     }
 
     return {
@@ -1864,7 +2529,7 @@ function createWhatsAppService(erpDb, options = {}) {
   function getNotificationHistory({ status, category, eventType, limit = 100 } = {}) {
     const where = [];
     const params = [];
-    if (status && ['sent', 'delivered', 'failed', 'pending'].includes(status)) {
+    if (status && ['sent', 'delivered', 'failed', 'pending', 'sending'].includes(status)) {
       where.push('delivery_status = ?');
       params.push(status);
     }
@@ -1887,7 +2552,8 @@ function createWhatsAppService(erpDb, options = {}) {
         SUM(CASE WHEN delivery_status = 'sent' THEN 1 ELSE 0 END) as sent,
         SUM(CASE WHEN delivery_status = 'delivered' THEN 1 ELSE 0 END) as delivered,
         SUM(CASE WHEN delivery_status = 'failed' THEN 1 ELSE 0 END) as failed,
-        SUM(CASE WHEN delivery_status = 'pending' THEN 1 ELSE 0 END) as pending
+        SUM(CASE WHEN delivery_status = 'pending' THEN 1 ELSE 0 END) as pending,
+        SUM(CASE WHEN delivery_status = 'sending' THEN 1 ELSE 0 END) as sending
       FROM whatsapp_notifications
     `).get();
 
@@ -1898,7 +2564,8 @@ function createWhatsAppService(erpDb, options = {}) {
         sent: Number(counts.sent || 0),
         delivered: Number(counts.delivered || 0),
         failed: Number(counts.failed || 0),
-        pending: Number(counts.pending || 0)
+        pending: Number(counts.pending || 0),
+        sending: Number(counts.sending || 0)
       }
     };
   }
@@ -2471,6 +3138,9 @@ function createWhatsAppService(erpDb, options = {}) {
     startQrConnection,
     testConnection,
     disconnect,
+    processPendingQueue,
+    runHealthCheck,
+    shutdown,
     getRecipients,
     updateRecipient,
     getNotificationHistory,
@@ -2484,7 +3154,17 @@ function createWhatsAppService(erpDb, options = {}) {
     notifyOpeningBalancesChanged,
     notifyOtherFinancialChange,
     // For automated unit/integration tests without contacting external servers
-    _setFetchImpl: (fn) => { httpFetch = fn; }
+    _setFetchImpl: (fn) => { httpFetch = fn; },
+    _setBaileysLoader: (fn) => { baileysLoader = fn; },
+    _getInternalState: () => ({
+      hasActiveSock: Boolean(activeSock),
+      socketGeneration,
+      reconnectAttempts,
+      hasReconnectTimer: Boolean(reconnectTimer),
+      manualDisconnect: isManualDisconnected(),
+      hasEncryptedCreds: hasSavedEncryptedSession(),
+      qrStatus: qrState.status
+    })
   };
 }
 

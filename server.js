@@ -4,7 +4,15 @@ const path = require('path');
 const fs = require('fs');
 const db = require('./db');
 const { createWhatsAppService } = require('./whatsapp');
-const { buildAccountStatement, renderStatementPdf } = require('./statements');
+const {
+  buildAccountStatement,
+  renderStatementPdf,
+  renderPartnersReportPdf,
+  renderAnalyticsReportPdf,
+  getPdfHealth,
+  closePdfBrowser
+} = require('./statements');
+const { createSandboxIntegrationRouter } = require('./sandboxIntegration');
 const wa = createWhatsAppService(db);
 
 function readTxSnapshot(id) {
@@ -91,7 +99,54 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ extended: true, limit: '100mb' }));
-app.use(express.static(path.join(__dirname, 'public')));
+
+// Prevent stale mobile/desktop browser caching of API data across devices
+app.use('/api', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
+
+app.use(express.static(path.join(__dirname, 'public'), {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('index.html')) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+    } else if (filePath.toLowerCase().endsWith('.ttf')) {
+      res.setHeader('Content-Type', 'font/ttf');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+  }
+}));
+
+function auditAdminAction(req, { actionType, entityType, entityId, previousValues = null, updatedValues = null, metadata = {} }) {
+  try {
+    const ua = String(req.headers['user-agent'] || '');
+    const isMobileUa = /mobile|android|iphone|ipad|ipod/i.test(ua);
+    db.recordAdminAudit({
+      adminId: req.user ? req.user.id : 'unknown',
+      adminName: req.user ? req.user.name : 'Admin',
+      adminUsername: req.user ? req.user.username : '',
+      actionType,
+      entityType,
+      entityId,
+      previousValues,
+      updatedValues,
+      metadata: {
+        deviceType: isMobileUa ? 'mobile' : 'desktop',
+        userAgent: ua.slice(0, 200),
+        ...metadata
+      }
+    });
+  } catch (err) {
+    console.warn('[Admin Audit Hook]:', err.message);
+  }
+}
+
+// Isolated Sandbox Integration API (uses separate data/sandbox/ordercenter_sandbox.db only; never touches production db.js or WhatsApp)
+app.use('/api/integration/sandbox', createSandboxIntegrationRouter());
 
 // Authentication Middleware
 function authMiddleware(req, res, next) {
@@ -352,6 +407,13 @@ app.put('/api/users/:id/phone', authMiddleware, adminMiddleware, (req, res) => {
   }
 
   db.updateUserPhone(user.id, formattedPhone);
+  auditAdminAction(req, {
+    actionType: 'edit_phone',
+    entityType: 'user',
+    entityId: user.id,
+    previousValues: { id: user.id, username: user.username, name: user.name, phone: user.phone || '' },
+    updatedValues: { id: user.id, username: user.username, name: user.name, phone: formattedPhone }
+  });
   res.json({
     message: `Phone number for ${user.name} updated successfully.`,
     phone: formattedPhone,
@@ -368,7 +430,15 @@ app.patch('/api/users/:id/status', authMiddleware, adminMiddleware, (req, res) =
     return res.status(400).json({ error: 'You cannot deactivate your own administrative account.' });
   }
 
+  const prevUser = db.getUserById(id);
   db.updateUserStatus(id, active);
+  auditAdminAction(req, {
+    actionType: 'edit_status',
+    entityType: 'user',
+    entityId: id,
+    previousValues: prevUser ? { id: prevUser.id, username: prevUser.username, name: prevUser.name, active: Boolean(prevUser.active) } : null,
+    updatedValues: { id, active: Boolean(active) }
+  });
   res.json({ message: `User status updated to ${active ? 'Active' : 'Suspended'}.` });
 });
 
@@ -386,6 +456,13 @@ app.put('/api/users/:id/password', authMiddleware, adminMiddleware, (req, res) =
   }
 
   db.updateUserPassword(user.username, newPassword);
+  auditAdminAction(req, {
+    actionType: 'reset_password',
+    entityType: 'user',
+    entityId: user.id,
+    previousValues: { id: user.id, username: user.username, name: user.name },
+    updatedValues: { id: user.id, passwordReset: true }
+  });
   res.json({ message: `Password for @${user.username} updated successfully.` });
 });
 
@@ -397,7 +474,15 @@ app.delete('/api/users/:id', authMiddleware, adminMiddleware, (req, res) => {
     return res.status(400).json({ error: 'You cannot delete your own account while signed in.' });
   }
 
+  const prevUser = db.getUserById(id);
   db.deleteUser(id);
+  auditAdminAction(req, {
+    actionType: 'delete',
+    entityType: 'user',
+    entityId: id,
+    previousValues: prevUser ? { id: prevUser.id, username: prevUser.username, name: prevUser.name, phone: prevUser.phone || '', role: prevUser.role, partner: prevUser.partner, active: Boolean(prevUser.active) } : null,
+    updatedValues: { deleted: true }
+  });
   res.json({ message: 'User account removed.' });
 });
 
@@ -491,6 +576,14 @@ app.put('/api/transactions/:id', authMiddleware, adminMiddleware, (req, res) => 
     const beforeBalances = db.allAccountBalances();
     const updated = db.updateTransaction(req.params.id, req.body || {});
     const afterBalances = db.allAccountBalances();
+    auditAdminAction(req, {
+      actionType: 'edit',
+      entityType: 'transaction',
+      entityId: req.params.id,
+      previousValues: oldTx,
+      updatedValues: updated,
+      metadata: { beforeBalances, afterBalances }
+    });
     fireWhatsApp(() => wa.notifyTransactionUpdated({
       oldTx,
       newTx: updated,
@@ -512,6 +605,14 @@ app.delete('/api/transactions/:id', authMiddleware, adminMiddleware, (req, res) 
     const beforeBalances = db.allAccountBalances();
     db.deleteTransaction(req.params.id);
     const afterBalances = db.allAccountBalances();
+    auditAdminAction(req, {
+      actionType: 'delete',
+      entityType: 'transaction',
+      entityId: req.params.id,
+      previousValues: oldTx,
+      updatedValues: { deleted: true },
+      metadata: { beforeBalances, afterBalances, reversibleSnapshot: true }
+    });
     fireWhatsApp(() => wa.notifyTransactionDeleted({
       oldTx,
       beforeBalances,
@@ -570,14 +671,14 @@ app.get('/api/partners/summary', authMiddleware, (req, res) => {
 // ACCOUNT RUNNING BALANCE & PDF STATEMENT ROUTES
 // ==========================================
 
-// Authoritative per-account statement with chronological running balances & date-range opening/closing
+// Authoritative per-account statement with chronological running balances & date-range opening/closing (default: Newest First)
 app.get('/api/accounts/:accountId/statement', authMiddleware, (req, res) => {
   try {
     const { from, to, sort } = req.query || {};
     const statement = buildAccountStatement(db, req.params.accountId, {
       fromDate: from || '',
       toDate: to || '',
-      sort: sort === 'desc' ? 'desc' : 'asc'
+      sort: sort === 'asc' ? 'asc' : 'desc'
     });
     res.json({ statement });
   } catch (err) {
@@ -585,14 +686,14 @@ app.get('/api/accounts/:accountId/statement', authMiddleware, (req, res) => {
   }
 });
 
-// Professional A4 Vector PDF account statement (uses the exact same calculation engine as JSON statement)
+// Professional A4 Vector PDF account statement (uses the exact same calculation engine & selected display order)
 app.get('/api/accounts/:accountId/statement/pdf', authMiddleware, async (req, res) => {
   try {
-    const { from, to } = req.query || {};
+    const { from, to, sort } = req.query || {};
     const statement = buildAccountStatement(db, req.params.accountId, {
       fromDate: from || '',
       toDate: to || '',
-      sort: 'asc'
+      sort: sort === 'asc' ? 'asc' : 'desc'
     });
     const pdfBuffer = await renderStatementPdf(statement, { generatedBy: req.user.name });
     const safeAcc = String(statement.account.id).toUpperCase();
@@ -603,10 +704,52 @@ app.get('/api/accounts/:accountId/statement/pdf', authMiddleware, async (req, re
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Length', pdfBuffer.length);
+    res.setHeader('Cache-Control', 'no-store');
     res.send(pdfBuffer);
   } catch (err) {
     console.error('[PDF Statement Error]:', err);
-    res.status(err.status || 500).json({ error: err.message || 'Failed to generate PDF account statement.' });
+    const status = err && err.status ? err.status : 500;
+    const safeMsg = (status < 500 || err.code === 'PDF_ENGINE_UNAVAILABLE')
+      ? (err.message || 'Failed to generate PDF account statement.')
+      : 'Unable to generate PDF statement right now. Please try again.';
+    res.status(status).json({ error: safeMsg });
+  }
+});
+
+// Server-side A4 Vector PDF: Partners, Equity & Loans Register
+app.get('/api/reports/partners/pdf', authMiddleware, async (req, res) => {
+  try {
+    const sort = req.query && req.query.sort === 'asc' ? 'asc' : 'desc';
+    const pdfBuffer = await renderPartnersReportPdf(db, { generatedBy: req.user.name, sort });
+    const today = new Date().toISOString().slice(0, 10);
+    const filename = `OrderCenter_Partners_Loans_Report_${today}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', pdfBuffer.length);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(pdfBuffer);
+  } catch (err) {
+    console.error('[PDF Partners Report Error]:', err);
+    const status = err && err.status ? err.status : 500;
+    res.status(status).json({ error: status < 500 || err.code === 'PDF_ENGINE_UNAVAILABLE' ? err.message : 'Unable to generate Partners & Loans PDF report.' });
+  }
+});
+
+// Server-side A4 Vector PDF: Financial Analytics (Income & Expense Report)
+app.get('/api/reports/analytics/pdf', authMiddleware, async (req, res) => {
+  try {
+    const pdfBuffer = await renderAnalyticsReportPdf(db, { generatedBy: req.user.name });
+    const today = new Date().toISOString().slice(0, 10);
+    const filename = `OrderCenter_Financial_Analytics_${today}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', pdfBuffer.length);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(pdfBuffer);
+  } catch (err) {
+    console.error('[PDF Analytics Report Error]:', err);
+    const status = err && err.status ? err.status : 500;
+    res.status(status).json({ error: status < 500 || err.code === 'PDF_ENGINE_UNAVAILABLE' ? err.message : 'Unable to generate Financial Analytics PDF report.' });
   }
 });
 
@@ -618,6 +761,14 @@ app.put('/api/balances', authMiddleware, adminMiddleware, (req, res) => {
   db.setOpeningBalances(balances);
   const newOpening = db.getOpeningBalances();
   const afterBalances = db.allAccountBalances();
+  auditAdminAction(req, {
+    actionType: 'edit',
+    entityType: 'opening_balances',
+    entityId: 'opening_balances',
+    previousValues: oldOpening,
+    updatedValues: newOpening,
+    metadata: { beforeBalances, afterBalances }
+  });
   fireWhatsApp(() => wa.notifyOpeningBalancesChanged({
     oldOpening,
     newOpening,
@@ -812,6 +963,14 @@ app.put('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
     const beforeBalances = db.allAccountBalances();
     const result = db.updateLoan(req.params.id, req.body || {});
     const afterBalances = db.allAccountBalances();
+    auditAdminAction(req, {
+      actionType: 'edit',
+      entityType: 'loan',
+      entityId: req.params.id,
+      previousValues: oldLoan,
+      updatedValues: result.loan,
+      metadata: { beforeBalances, afterBalances, linkedTxId: result.transaction ? result.transaction.id : null }
+    });
     fireWhatsApp(() => wa.notifyLoanEvent({
       action: 'updated',
       loan: result.loan,
@@ -831,9 +990,18 @@ app.put('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
 app.delete('/api/loans/:id', authMiddleware, adminMiddleware, (req, res) => {
   try {
     const oldLoan = readLoanSnapshot(req.params.id);
+    const oldRepayments = db.db.prepare('SELECT * FROM loan_repayments WHERE loan_id = ?').all(req.params.id);
     const beforeBalances = db.allAccountBalances();
     const result = db.deleteLoan(req.params.id);
     const afterBalances = db.allAccountBalances();
+    auditAdminAction(req, {
+      actionType: 'delete',
+      entityType: 'loan',
+      entityId: req.params.id,
+      previousValues: { loan: oldLoan, repayments: oldRepayments },
+      updatedValues: { deleted: true, removedTxIds: result.removedTxIds || [] },
+      metadata: { beforeBalances, afterBalances, reversibleSnapshot: true }
+    });
     fireWhatsApp(() => wa.notifyLoanEvent({
       action: 'deleted',
       loan: oldLoan,
@@ -876,6 +1044,16 @@ app.get('/api/audit/confirmations', authMiddleware, adminMiddleware, (req, res) 
     res.json({ logs: db.getConfirmationAuditLogs(limit) });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Failed to fetch confirmation audit history.' });
+  }
+});
+
+// Audit Trail for Super Admin Edits & Deletions across all devices (Admin Only)
+app.get('/api/audit/admin', authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    const { entityType = '', actionType = '', limit = 100 } = req.query || {};
+    res.json({ logs: db.getAdminAuditLogs({ entityType, actionType, limit }) });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to fetch admin audit log.' });
   }
 });
 
@@ -955,6 +1133,14 @@ app.delete('/api/loan-repayments/:id', authMiddleware, adminMiddleware, (req, re
     const beforeBalances = db.allAccountBalances();
     const result = db.deleteLoanRepayment(req.params.id);
     const afterBalances = db.allAccountBalances();
+    auditAdminAction(req, {
+      actionType: 'delete',
+      entityType: 'loan_repayment',
+      entityId: req.params.id,
+      previousValues: oldRep,
+      updatedValues: { deleted: true, restoredLoan: result.loan || null, removedTxId: result.removedTxId || null },
+      metadata: { beforeBalances, afterBalances, reversibleSnapshot: true }
+    });
     if (result.loan && oldRep) {
       fireWhatsApp(() => wa.notifyLoanEvent({
         action: 'repayment_deleted',
@@ -1086,11 +1272,23 @@ app.post('/api/restore', authMiddleware, adminMiddleware, (req, res) => {
 // WHATSAPP FINANCIAL NOTIFICATION ROUTES (ADMIN ONLY)
 // ==========================================
 
+app.get('/api/health', async (req, res) => {
+  let pdfReady = false;
+  try {
+    const h = await getPdfHealth();
+    pdfReady = Boolean(h && h.ready);
+  } catch (_) {}
+  res.json({ ok: true, uptimeSeconds: Math.round(process.uptime()), pdfReady });
+});
+
 app.get('/api/whatsapp/status', authMiddleware, adminMiddleware, (req, res) => {
   const cfg = wa.getPublicConfig();
   res.json({
     provider: cfg.provider,
     connected: cfg.connected,
+    connectionStatus: cfg.connectionStatus,
+    manualDisconnect: cfg.manualDisconnect,
+    reconnectAttempts: cfg.reconnectAttempts,
     qrStatus: cfg.qrStatus,
     qrDataUrl: cfg.qrDataUrl,
     qrUpdatedAt: cfg.qrUpdatedAt,
@@ -1101,6 +1299,9 @@ app.get('/api/whatsapp/status', authMiddleware, adminMiddleware, (req, res) => {
     verifiedName: cfg.verifiedName,
     verifiedDisplayPhone: cfg.verifiedDisplayPhone,
     lastVerifiedAt: cfg.lastVerifiedAt,
+    lastConnectedAt: cfg.lastConnectedAt,
+    lastDisconnectedAt: cfg.lastDisconnectedAt,
+    lastHealthCheckAt: cfg.lastHealthCheckAt,
     lastError: cfg.lastError,
     hasAccessToken: cfg.hasAccessToken,
     stats: cfg.stats
@@ -1153,10 +1354,23 @@ app.post('/api/whatsapp/test-connection', authMiddleware, adminMiddleware, async
 app.post('/api/whatsapp/disconnect', authMiddleware, adminMiddleware, async (req, res) => {
   try {
     const clearCredentials = Boolean(req.body && req.body.clearCredentials);
-    const config = await wa.disconnect({ clearCredentials });
-    res.json({ message: 'WhatsApp sender disconnected.', config });
+    const unlink = Boolean(req.body && req.body.unlink);
+    const config = await wa.disconnect({ clearCredentials, unlink });
+    const msg = (unlink || clearCredentials)
+      ? 'WhatsApp device logged out and stored session credentials removed.'
+      : 'WhatsApp paused/disconnected. Saved session preserved — click Reconnect anytime without scanning QR.';
+    res.json({ message: msg, config });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Failed to disconnect WhatsApp.' });
+  }
+});
+
+app.post('/api/whatsapp/queue/process', authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const results = await wa.processPendingQueue();
+    res.json({ ok: true, processed: results.length, results, config: wa.getPublicConfig() });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || 'Failed to process WhatsApp queue.' });
   }
 });
 
@@ -1227,7 +1441,7 @@ app.use((err, req, res, next) => {
 });
 
 // Start Express Server
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`====================================================`);
   console.log(`Order Center ERP Server is running on port ${PORT}`);
   console.log(`Web Portal URL: http://localhost:${PORT}`);
@@ -1235,3 +1449,21 @@ app.listen(PORT, () => {
   console.log(`SQLite Database: ${path.join(__dirname, 'data', 'ordercenter.db')}`);
   console.log(`====================================================`);
 });
+
+// Graceful shutdown: cleanly close WhatsApp WebSocket WITHOUT logging out or wiping encrypted credentials
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Server] Received ${signal} — shutting down gracefully (preserving WhatsApp session)...`);
+  try { wa.shutdown(); } catch (_) {}
+  try { await closePdfBrowser(); } catch (_) {}
+  try {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  } catch (_) {
+    process.exit(0);
+  }
+}
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

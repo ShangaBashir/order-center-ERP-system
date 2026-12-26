@@ -13,7 +13,8 @@
       theme: {
         extend: {
           fontFamily: {
-            sans: ['"Plus Jakarta Sans"', 'Inter', 'Segoe UI', 'sans-serif'],
+            sans: ['"NRT Kurdish"', '"Plus Jakarta Sans"', 'Inter', 'Segoe UI', 'sans-serif'],
+            mono: ['"NRT Kurdish"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace'],
           },
           colors: {
             brand: {
@@ -82,11 +83,28 @@
   <!-- Lucide Icons standalone script -->
   <script src="https://unpkg.com/lucide@latest"></script>
 
+  <!-- Locally Hosted NRT Font for ALL Kurdish & Arabic text -->
+  <link rel="preload" as="font" type="font/ttf" href="/fonts/NRT-Reg.ttf" crossorigin>
   <!-- Google Fonts: Plus Jakarta Sans -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
   <style>
+    @font-face {
+      font-family: 'NRT Kurdish';
+      src: url('/fonts/NRT-Reg.ttf') format('truetype');
+      font-weight: 100 900;
+      font-style: normal;
+      font-display: swap;
+      unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
+    }
+    @font-face {
+      font-family: 'NRT';
+      src: url('/fonts/NRT-Reg.ttf') format('truetype');
+      font-weight: 100 900;
+      font-style: normal;
+      font-display: swap;
+    }
     /* Hide native Edge/Chromium password reveal icon to prevent duplicate eye buttons */
     input[type="password"]::-ms-reveal,
     input[type="password"]::-ms-clear {
@@ -103,12 +121,16 @@
       width: 100%;
     }
     body {
-      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
+      font-family: 'NRT Kurdish', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
     }
-    .font-nrt {
-      font-family: 'Plus Jakarta Sans', sans-serif !important;
+    input, textarea, select, option, button {
+      font-family: 'NRT Kurdish', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+    .font-nrt, [dir="rtl"], [lang="ku"], [lang="ckb"], [lang="ar"] {
+      font-family: 'NRT Kurdish', 'NRT', 'Plus Jakarta Sans', sans-serif !important;
+      letter-spacing: 0;
     }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
@@ -471,7 +493,7 @@
         const token = this.getToken();
         if (!token) return null;
         try {
-          const res = await fetch('/api/auth/me', { headers: this.headers() });
+          const res = await fetch('/api/auth/me', { headers: this.headers(), cache: 'no-store' });
           if (!res.ok) { this.clearToken(); return null; }
           const data = await res.json();
           return data.user;
@@ -489,7 +511,7 @@
 
       async getTransactions() {
         if (!isNodeBackend) return JSON.parse(localStorage.getItem('ordercenter_erp_v1_txs') || '[]');
-        const res = await fetch('/api/transactions', { headers: this.headers() });
+        const res = await fetch('/api/transactions', { headers: this.headers(), cache: 'no-store' });
         const data = await this.safeJson(res, 'Failed to load transactions');
         return data.transactions || [];
       },
@@ -553,14 +575,14 @@
 
       async getBalances() {
         if (!isNodeBackend) return JSON.parse(localStorage.getItem('ordercenter_opening_balances') || '{"fib":0,"cihan":0,"qi":0,"hyperpost":0,"cash":0}');
-        const res = await fetch('/api/balances', { headers: this.headers() });
+        const res = await fetch('/api/balances', { headers: this.headers(), cache: 'no-store' });
         const data = await this.safeJson(res, 'Failed to load balances');
         return data.balances;
       },
 
       async getCurrentBalances() {
         if (!isNodeBackend) return null;
-        const res = await fetch('/api/balances/current', { headers: this.headers() });
+        const res = await fetch('/api/balances/current', { headers: this.headers(), cache: 'no-store' });
         const data = await this.safeJson(res, 'Failed to load current account balances');
         return data.balances || null;
       },
@@ -583,7 +605,7 @@
       async getExchangeRate() {
         if (!isNodeBackend) return Number(localStorage.getItem('ordercenter_usd_rate')) || 1500;
         try {
-          const res = await fetch('/api/settings/exchange-rate');
+          const res = await fetch('/api/settings/exchange-rate', { cache: 'no-store' });
           if (!res.ok) return Number(localStorage.getItem('ordercenter_usd_rate')) || 1500;
           const data = await res.json();
           return Number(data.exchangeRate) || 1500;
@@ -612,7 +634,7 @@
       async getLoans() {
         if (!isNodeBackend) return JSON.parse(localStorage.getItem('ordercenter_loans_v1') || '[]');
         try {
-          const res = await fetch('/api/loans', { headers: this.headers() });
+          const res = await fetch('/api/loans', { headers: this.headers(), cache: 'no-store' });
           if (!res.ok) return JSON.parse(localStorage.getItem('ordercenter_loans_v1') || '[]');
           const data = await res.json();
           return data.loans || [];
@@ -681,7 +703,7 @@
       async getLoanRepayments() {
         if (!isNodeBackend) return JSON.parse(localStorage.getItem('ordercenter_loan_repayments_v1') || '[]');
         try {
-          const res = await fetch('/api/loan-repayments', { headers: this.headers() });
+          const res = await fetch('/api/loan-repayments', { headers: this.headers(), cache: 'no-store' });
           if (!res.ok) return JSON.parse(localStorage.getItem('ordercenter_loan_repayments_v1') || '[]');
           const data = await res.json();
           return data.repayments || [];
@@ -722,7 +744,7 @@
 
       async getUsers() {
         if (!isNodeBackend) return JSON.parse(localStorage.getItem('ordercenter_users') || '[]');
-        const res = await fetch('/api/users', { headers: this.headers() });
+        const res = await fetch('/api/users', { headers: this.headers(), cache: 'no-store' });
         if (!res.ok) return [];
         const data = await res.json();
         return data.users || [];
@@ -919,11 +941,11 @@
         return await this.safeJson(res, 'Failed to generate WhatsApp QR code');
       },
 
-      async disconnectWhatsApp(clearCredentials = false) {
+      async disconnectWhatsApp(clearCredentials = false, unlink = false) {
         const res = await fetch('/api/whatsapp/disconnect', {
           method: 'POST',
           headers: this.headers(),
-          body: JSON.stringify({ clearCredentials })
+          body: JSON.stringify({ clearCredentials, unlink })
         });
         return await this.safeJson(res, 'Failed to disconnect WhatsApp');
       },
@@ -961,25 +983,21 @@
       },
 
       // Authoritative Account Running Balance & PDF Statements
-      async getAccountStatement(accountId, { from = '', to = '', sort = 'asc' } = {}) {
+      async getAccountStatement(accountId, { from = '', to = '', sort = 'desc' } = {}) {
         const qs = new URLSearchParams();
         if (from) qs.set('from', from);
         if (to) qs.set('to', to);
         if (sort) qs.set('sort', sort);
         const res = await fetch(`/api/accounts/${encodeURIComponent(accountId)}/statement${qs.toString() ? '?' + qs.toString() : ''}`, {
-          headers: this.headers()
+          headers: this.headers(),
+          cache: 'no-store'
         });
         const data = await this.safeJson(res, 'Failed to load account statement');
         return data.statement;
       },
 
-      async downloadAccountStatementPdf(accountId, { from = '', to = '' } = {}) {
-        const qs = new URLSearchParams();
-        if (from) qs.set('from', from);
-        if (to) qs.set('to', to);
-        const res = await fetch(`/api/accounts/${encodeURIComponent(accountId)}/statement/pdf${qs.toString() ? '?' + qs.toString() : ''}`, {
-          headers: this.headers()
-        });
+      async downloadPdfUrl(endpoint, fallbackFilename = 'OrderCenter_Report.pdf') {
+        const res = await fetch(endpoint, { headers: this.headers() });
         if (!res.ok) {
           let errMsg = `Failed to export PDF (HTTP ${res.status})`;
           try {
@@ -988,21 +1006,70 @@
           } catch (_) {}
           throw new Error(errMsg);
         }
+        const contentType = res.headers.get('content-type') || '';
         const blob = await res.blob();
+        if (!contentType.toLowerCase().includes('application/pdf') || blob.size < 100) {
+          throw new Error('Server did not return a valid PDF document.');
+        }
         const disp = res.headers.get('content-disposition') || '';
         const match = disp.match(/filename="([^"]+)"/i);
-        const filename = match ? match[1] : `OrderCenter_Statement_${String(accountId).toUpperCase()}.pdf`;
-        const url = URL.createObjectURL(blob);
+        const filename = match ? match[1] : fallbackFilename;
+        const pdfBlob = new Blob([blob], { type: 'application/pdf' });
+        const url = URL.createObjectURL(pdfBlob);
         const a = document.createElement('a');
         a.href = url;
         a.download = filename;
+        a.rel = 'noopener';
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 3000);
+        // Generous timeout so Safari/iOS/mobile downloads complete before revoking object URL
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
         return filename;
+      },
+
+      async downloadAccountStatementPdf(accountId, { from = '', to = '', sort = 'desc' } = {}) {
+        const qs = new URLSearchParams();
+        if (from) qs.set('from', from);
+        if (to) qs.set('to', to);
+        if (sort) qs.set('sort', sort);
+        const endpoint = `/api/accounts/${encodeURIComponent(accountId)}/statement/pdf${qs.toString() ? '?' + qs.toString() : ''}`;
+        return this.downloadPdfUrl(endpoint, `OrderCenter_Statement_${String(accountId).toUpperCase()}.pdf`);
+      },
+
+      async downloadModuleReportPdf(moduleName, { sort = 'desc' } = {}) {
+        const qs = sort ? `?sort=${encodeURIComponent(sort)}` : '';
+        const map = {
+          partners: { endpoint: `/api/reports/partners/pdf${qs}`, file: 'OrderCenter_Partners_Loans_Report.pdf' },
+          analytics: { endpoint: '/api/reports/analytics/pdf', file: 'OrderCenter_Financial_Analytics.pdf' },
+          all_ledger: { endpoint: `/api/accounts/all/statement/pdf${qs}`, file: 'OrderCenter_All_Accounts_Ledger.pdf' }
+        };
+        const target = map[moduleName] || map.all_ledger;
+        return this.downloadPdfUrl(target.endpoint, target.file);
       }
     };
+
+    // Canonical financial record comparator (actual date/time -> createdAt -> unique id)
+    function parseFinancialRecordMs(record) {
+      const d = record && record.date ? new Date(record.date).getTime() : NaN;
+      if (!Number.isNaN(d)) return d;
+      const c = record && (record.createdAt || record.created_at) ? new Date(record.createdAt || record.created_at).getTime() : NaN;
+      return Number.isNaN(c) ? 0 : c;
+    }
+
+    function compareFinancialRecords(a, b, order = 'desc') {
+      const dir = order === 'asc' ? 1 : -1;
+      const da = parseFinancialRecordMs(a);
+      const db = parseFinancialRecordMs(b);
+      if (da !== db) return (da - db) * dir;
+      const ca = String((a && (a.createdAt || a.created_at)) || '');
+      const cb = String((b && (b.createdAt || b.created_at)) || '');
+      if (ca !== cb) return (ca < cb ? -1 : 1) * dir;
+      const ia = String((a && a.id) || '');
+      const ib = String((b && b.id) || '');
+      if (ia === ib) return 0;
+      return (ia < ib ? -1 : 1) * dir;
+    }
 
     // Recognizable green WhatsApp SVG icon
     function WhatsAppLogoIcon({ className = "w-5 h-5" }) {
@@ -1236,17 +1303,37 @@
         }
       };
 
-      const handleDisconnect = async (clearCredentials = false) => {
+      const handleDisconnect = async (clearCredentials = false, unlink = false) => {
         try {
-          const res = await api.disconnectWhatsApp(clearCredentials);
+          const res = await api.disconnectWhatsApp(clearCredentials, unlink);
           setConfig(res.config);
-          setTestBanner({ type: 'info', text: clearCredentials ? 'WhatsApp disconnected and stored API credentials cleared.' : 'WhatsApp sender disconnected.' });
+          setTestBanner({
+            type: 'info',
+            text: res.message || ((unlink || clearCredentials)
+              ? 'WhatsApp device logged out and stored credentials cleared.'
+              : 'WhatsApp disconnected. Saved session preserved — click Reconnect anytime.')
+          });
           if (onStatusChange) onStatusChange(res.config);
-          triggerToast('WhatsApp sender disconnected.');
+          triggerToast((unlink || clearCredentials) ? 'WhatsApp device logged out & unlinked.' : 'WhatsApp paused/disconnected.');
         } catch (err) {
           triggerToast(`Error: ${err.message}`);
         }
       };
+
+      const resolveWaState = (cfg) => {
+        const st = cfg?.connectionStatus || (cfg?.connected ? 'connected' : 'disconnected');
+        if (st === 'connected' || cfg?.connected) {
+          return { key: 'connected', label: 'Connected', dot: 'bg-[#25D366]', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200', card: 'bg-emerald-50/70 border-emerald-200' };
+        }
+        if (st === 'reconnecting') {
+          return { key: 'reconnecting', label: 'Reconnecting', dot: 'bg-amber-400 animate-pulse', badge: 'bg-amber-50 text-amber-800 border-amber-200', card: 'bg-amber-50/60 border-amber-200' };
+        }
+        if (st === 'auth_required') {
+          return { key: 'auth_required', label: 'Authentication Required', dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700 border-rose-200', card: 'bg-rose-50/60 border-rose-200' };
+        }
+        return { key: 'disconnected', label: 'Disconnected', dot: 'bg-slate-400', badge: 'bg-slate-100 text-slate-600 border-slate-200', card: 'bg-slate-50 border-slate-200' };
+      };
+      const waState = resolveWaState(config);
 
       const updateDraft = (userId, patch) => {
         setRecipientDrafts(prev => ({
@@ -1338,13 +1425,9 @@
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-base sm:text-lg font-black text-slate-900">WhatsApp Financial Notifications</h3>
-                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${
-                      config?.connected
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : 'bg-slate-100 text-slate-600 border-slate-200'
-                    }`}>
-                      <span className={`w-1.5 h-1.5 rounded-full ${config?.connected ? 'bg-[#25D366]' : 'bg-slate-400'}`}></span>
-                      {config?.connected ? 'Connected' : 'Disconnected'}
+                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${waState.badge}`}>
+                      <span className={`w-1.5 h-1.5 rounded-full ${waState.dot}`}></span>
+                      {waState.label}
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 truncate">
@@ -1438,39 +1521,53 @@
                   </div>
 
                   {/* Connection Status Card */}
-                  <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                    config?.connected
-                      ? 'bg-emerald-50/70 border-emerald-200'
-                      : 'bg-slate-50 border-slate-200'
-                  }`}>
+                  <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${waState.card}`}>
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className={`w-2.5 h-2.5 rounded-full ${config?.connected ? 'bg-[#25D366]' : (config?.qrStatus === 'qr_ready' || config?.qrStatus === 'connecting' ? 'bg-amber-400 animate-pulse' : 'bg-slate-400')}`}></span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className={`w-2.5 h-2.5 rounded-full ${waState.dot}`}></span>
                         <span className="text-sm font-black text-slate-900">
-                          {config?.connected
-                            ? 'WhatsApp Connected & Ready'
-                            : config?.qrStatus === 'qr_ready'
-                              ? 'Waiting for QR Scan on 07511946651...'
-                              : config?.qrStatus === 'connecting'
-                                ? 'Connecting to WhatsApp...'
-                                : 'WhatsApp Disconnected'}
+                          {waState.key === 'connected'
+                            ? 'WhatsApp Connected & Active (24/7 Background Service)'
+                            : waState.key === 'reconnecting'
+                              ? `Reconnecting Automatically${config?.reconnectAttempts > 0 ? ` (Attempt #${config.reconnectAttempts})` : ''}...`
+                              : waState.key === 'auth_required'
+                                ? (config?.qrStatus === 'qr_ready' ? 'Authentication Required — Scan QR Code on 07511946651' : 'Authentication Required — Re-scan QR Code')
+                                : (config?.manualDisconnect && config?.hasSavedSession
+                                  ? 'Disconnected Manually (Saved Session Ready)'
+                                  : 'WhatsApp Disconnected')}
                         </span>
                       </div>
-                      {config?.connected ? (
-                        <p className="text-xs text-emerald-800 font-medium">
-                          Linked Account: <strong>{config.verifiedName || 'WhatsApp'}</strong> (<span className="font-mono">{config.verifiedDisplayPhone || config.senderPhoneE164}</span>)
-                          {config.lastVerifiedAt ? ` • Verified ${new Date(config.lastVerifiedAt).toLocaleString()}` : ''}
-                        </p>
-                      ) : (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 font-medium">
+                        {config?.connected && (
+                          <span className="text-emerald-800">
+                            Linked: <strong>{config.verifiedName || 'WhatsApp'}</strong> (<span className="font-mono">{config.verifiedDisplayPhone || config.senderPhoneE164}</span>)
+                          </span>
+                        )}
+                        {config?.lastConnectedAt && (
+                          <span>
+                            Last Connected: <strong className="font-mono text-slate-800">{new Date(config.lastConnectedAt).toLocaleString()}</strong>
+                          </span>
+                        )}
+                        {(config?.stats?.pending > 0 || config?.stats?.sending > 0) && (
+                          <span className="text-amber-800 font-bold">
+                            Queued Messages: {(config.stats.pending || 0) + (config.stats.sending || 0)}
+                          </span>
+                        )}
+                      </div>
+                      {!config?.connected && (
                         <p className="text-xs text-slate-600">
                           {senderForm.provider === 'whatsapp_qr'
-                            ? 'Click "Connect via QR Code" below and scan using WhatsApp → Linked Devices on 07511946651.'
+                            ? (config?.manualDisconnect && config?.hasSavedSession
+                              ? 'Automatic reconnection is paused because you disconnected manually. Click "Reconnect" to resume without scanning a QR code.'
+                              : waState.key === 'reconnecting'
+                                ? 'Using saved encrypted session credentials. Pending financial notifications are safely queued and will send automatically once reconnected.'
+                                : 'Click "Connect via QR Code" below and scan using WhatsApp → Linked Devices on 07511946651.')
                             : 'Configure your Meta WhatsApp Business Cloud API credentials and click Test Connection.'}
                         </p>
                       )}
                       {config?.lastError && !config?.connected && (
                         <div className="mt-1.5 text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
-                          {config.lastError}
+                          Last Error: {config.lastError}
                         </div>
                       )}
                     </div>
@@ -1484,14 +1581,26 @@
                         <Icon name="check-circle" className="w-3.5 h-3.5" />
                         <span>{testingConn ? 'Checking...' : 'Test Connection'}</span>
                       </button>
-                      {(config?.connected || config?.qrStatus === 'qr_ready' || config?.qrStatus === 'connecting') && (
+                      {(config?.connected || waState.key === 'reconnecting' || config?.qrStatus === 'qr_ready' || config?.qrStatus === 'connecting') && (
                         <button
                           type="button"
-                          onClick={() => handleDisconnect(false)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold transition"
+                          onClick={() => handleDisconnect(false, false)}
+                          title="Pause WhatsApp and stop auto-reconnect while keeping encrypted session saved"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-amber-50 text-amber-800 border border-amber-300 text-xs font-bold transition"
                         >
                           <Icon name="x" className="w-3.5 h-3.5" />
                           <span>Disconnect</span>
+                        </button>
+                      )}
+                      {(config?.connected || config?.hasSavedSession) && (
+                        <button
+                          type="button"
+                          onClick={() => handleDisconnect(true, true)}
+                          title="Log out of WhatsApp and permanently delete saved encrypted session credentials"
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold transition"
+                        >
+                          <Icon name="log-out" className="w-3.5 h-3.5" />
+                          <span>Logout / Unlink</span>
                         </button>
                       )}
                     </div>
@@ -1535,7 +1644,7 @@
                             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-black shadow-md shadow-emerald-600/20 transition disabled:opacity-60"
                           >
                             <WhatsAppLogoIcon className="w-4 h-4" />
-                            <span>{startingQr ? 'Generating QR...' : (config?.connected ? 'Reconnect' : 'Connect via QR Code')}</span>
+                            <span>{startingQr ? 'Connecting...' : (config?.connected || config?.hasSavedSession ? 'Reconnect' : 'Connect via QR Code')}</span>
                           </button>
                           {!config?.connected && (
                             <button
@@ -1603,15 +1712,24 @@
                       {config?.connected && (
                         <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 flex-wrap">
                           <div className="text-xs text-emerald-900">
-                            <strong>Live Linked Device Active:</strong> All enabled financial notifications will automatically send from <strong className="font-mono">{config.verifiedDisplayPhone || config.senderPhoneE164}</strong>.
+                            <strong>Persistent Encrypted Session Active:</strong> All enabled financial notifications automatically send from <strong className="font-mono">{config.verifiedDisplayPhone || config.senderPhoneE164}</strong> and queue safely during any temporary network interruption.
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDisconnect(false)}
-                            className="px-3.5 py-1.5 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold transition"
-                          >
-                            Unlink Device
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleDisconnect(false, false)}
+                              className="px-3 py-1.5 rounded-xl bg-white hover:bg-amber-50 text-amber-800 border border-amber-300 text-xs font-bold transition"
+                            >
+                              Disconnect
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDisconnect(true, true)}
+                              className="px-3 py-1.5 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold transition"
+                            >
+                              Logout / Unlink Device
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1897,6 +2015,9 @@
                       {historySummary.pending > 0 && (
                         <span className="px-3 py-1 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 text-xs font-bold">Pending: {historySummary.pending}</span>
                       )}
+                      {historySummary.sending > 0 && (
+                        <span className="px-3 py-1 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold">Sending: {historySummary.sending}</span>
+                      )}
                     </div>
                     <div className="flex items-center gap-2 flex-wrap">
                       <select
@@ -1912,6 +2033,7 @@
                         <option value="sent">Sent</option>
                         <option value="failed">Failed</option>
                         <option value="pending">Pending</option>
+                        <option value="sending">Sending</option>
                       </select>
                       <select
                         value={historyFilterCategory}
@@ -1979,7 +2101,9 @@
                                         ? 'bg-sky-50 text-sky-700 border border-sky-200'
                                         : item.deliveryStatus === 'failed'
                                           ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                                          : 'bg-amber-50 text-amber-700 border border-amber-200'
+                                          : item.deliveryStatus === 'sending'
+                                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                            : 'bg-amber-50 text-amber-700 border border-amber-200'
                                   }`}>
                                     {item.deliveryStatus}
                                     {item.retryCount > 0 ? ` (#${item.retryCount})` : ''}
@@ -2779,7 +2903,7 @@
       const [appliedFrom, setAppliedFrom] = useState('');
       const [appliedTo, setAppliedTo] = useState('');
       const [activeQuick, setActiveQuick] = useState('all');
-      const [sortOrder, setSortOrder] = useState('asc'); // 'asc' chronological default, 'desc' newest first
+      const [sortOrder, setSortOrder] = useState('desc'); // 'desc' newest first default, 'asc' oldest first (chronological)
       const [localSearch, setLocalSearch] = useState('');
       const [statement, setStatement] = useState(null);
       const [loading, setLoading] = useState(false);
@@ -2873,21 +2997,26 @@
         fetchStatement();
       }, [apiAccountId, appliedFrom, appliedTo, sortOrder, transactions, openingBalances, loans, loanRepayments]);
 
+      const exportingPdfRef = React.useRef(false);
       const handleExportPdf = async () => {
+        if (exportingPdfRef.current || exportingPdf) return;
         if (fromInput && toInput && fromInput > toInput) {
-          triggerToast('From Date cannot be later than To Date.');
+          triggerToast('From Date cannot be later than To Date.', 'error');
           return;
         }
+        exportingPdfRef.current = true;
         setExportingPdf(true);
         try {
           const filename = await api.downloadAccountStatementPdf(apiAccountId, {
             from: appliedFrom,
-            to: appliedTo
+            to: appliedTo,
+            sort: sortOrder
           });
-          triggerToast(`PDF statement downloaded: ${filename}`);
+          triggerToast(`PDF statement downloaded: ${filename}`, 'success');
         } catch (err) {
-          triggerToast(`PDF Export Error: ${err.message}`);
+          triggerToast(`PDF Export Error: ${err.message}`, 'error');
         } finally {
+          exportingPdfRef.current = false;
           setExportingPdf(false);
         }
       };
@@ -3258,6 +3387,44 @@
                       <span className="text-slate-500">Before: <strong>{formatIQD(row.balanceBefore)}</strong></span>
                       <span className={`font-black ${row.balanceAfter < 0 ? 'text-rose-700' : 'text-slate-900'}`}>After: {formatIQD(row.balanceAfter)}</span>
                     </div>
+                    {rawTx && (
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-100/80">
+                        <button
+                          type="button"
+                          onClick={() => onViewTx(rawTx)}
+                          data-testid="statement-mobile-view-btn"
+                          className="min-h-[36px] px-3 py-1.5 text-indigo-600 hover:text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl font-bold text-xs inline-flex items-center gap-1.5 transition touch-manipulation"
+                          title="View Record"
+                        >
+                          <Icon name="eye" className="w-3.5 h-3.5" />
+                          <span>View</span>
+                        </button>
+                        {isAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onEditTx(rawTx)}
+                              data-testid="statement-mobile-edit-btn"
+                              className="min-h-[36px] px-3 py-1.5 text-slate-700 hover:text-indigo-700 bg-slate-100 hover:bg-slate-200 rounded-xl font-bold text-xs inline-flex items-center gap-1.5 transition touch-manipulation"
+                              title="Edit"
+                            >
+                              <Icon name="edit-3" className="w-3.5 h-3.5" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteTx(rawTx.id)}
+                              data-testid="statement-mobile-delete-btn"
+                              className="min-h-[36px] px-3 py-1.5 text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-xl font-bold text-xs inline-flex items-center gap-1.5 transition touch-manipulation"
+                              title="Delete"
+                            >
+                              <Icon name="trash-2" className="w-3.5 h-3.5" />
+                              <span>Delete</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -3595,12 +3762,21 @@
     function App() {
       // Language State (Permanently English - Kurdish removed)
 
-      // Sync with Node.js & SQLite Database on Mount
-      const loadServerData = async () => {
+      // Sync with Node.js & SQLite Database (prevents stale cross-device state & race overwrites)
+      const syncSeqRef = React.useRef(0);
+      const lastSyncAtRef = React.useRef(0);
+
+      const loadServerData = async ({ force = false } = {}) => {
+        const nowTs = Date.now();
+        if (!force && nowTs - lastSyncAtRef.current < 2500) return;
+        const seq = ++syncSeqRef.current;
+        lastSyncAtRef.current = nowTs;
         try {
           const me = await api.getMe();
+          if (seq !== syncSeqRef.current) return;
           if (me) {
             setCurrentUser(me);
+            localStorage.setItem('ordercenter_session', JSON.stringify(me));
             const [serverTxs, serverBalances, serverLoans, serverRepayments, serverRate] = await Promise.all([
               api.getTransactions(),
               api.getBalances(),
@@ -3608,6 +3784,7 @@
               api.getLoanRepayments ? api.getLoanRepayments() : Promise.resolve([]),
               api.getExchangeRate ? api.getExchangeRate() : Promise.resolve(1500)
             ]);
+            if (seq !== syncSeqRef.current) return;
             if (serverTxs && Array.isArray(serverTxs)) {
               const sanitized = serverTxs.map(tx => {
                 const rawRate = Number(tx.exchangeRate);
@@ -3641,10 +3818,14 @@
               localStorage.setItem('ordercenter_loan_repayments_v1', JSON.stringify(serverRepayments));
             }
 
-            try { setFeatures(await api.getFeatures()); } catch (e) { console.warn('[API] features:', e.message); }
+            try {
+              const feat = await api.getFeatures();
+              if (seq === syncSeqRef.current && feat) setFeatures(feat);
+            } catch (e) { console.warn('[API] features:', e.message); }
 
             if (me.role === 'admin') {
               const serverUsers = await api.getUsers();
+              if (seq !== syncSeqRef.current) return;
               if (serverUsers && Array.isArray(serverUsers) && serverUsers.length > 0) {
                 const todayStr = new Date().toISOString().split('T')[0];
                 const normalized = serverUsers.map(u => ({
@@ -3656,7 +3837,7 @@
               }
               try {
                 const waSt = await api.getWhatsAppStatus();
-                if (waSt) setWhatsAppStatus(waSt);
+                if (seq === syncSeqRef.current && waSt) setWhatsAppStatus(waSt);
               } catch (e) { console.warn('[API] whatsapp status:', e.message); }
             }
           } else if (isNodeBackend) {
@@ -3670,7 +3851,23 @@
       };
 
       useEffect(() => {
-        loadServerData();
+        loadServerData({ force: true });
+        if (!isNodeBackend) return;
+        const syncIfActive = () => {
+          if (document.visibilityState !== 'visible') return;
+          if (!api.getToken()) return;
+          if (isSubmittingRef.current) return;
+          loadServerData();
+        };
+        const onVisibility = () => { if (document.visibilityState === 'visible') syncIfActive(); };
+        window.addEventListener('focus', syncIfActive);
+        document.addEventListener('visibilitychange', onVisibility);
+        const timer = setInterval(syncIfActive, 20000);
+        return () => {
+          window.removeEventListener('focus', syncIfActive);
+          document.removeEventListener('visibilitychange', onVisibility);
+          clearInterval(timer);
+        };
       }, []);
 
       const lang = 'en';
@@ -4471,6 +4668,7 @@
       const [selectedPartnerFilter, setSelectedPartnerFilter] = useState('all');
       const [selectedTypeFilter, setSelectedTypeFilter] = useState('all');
       const [dateFilter, setDateFilter] = useState('all');
+      const [txSortOrder, setTxSortOrder] = useState('desc'); // 'desc' Newest First default, 'asc' Oldest First
       const [txCurrentPage, setTxCurrentPage] = useState(1);
       const TXS_PER_PAGE = 10;
       const [recentTxCurrentPage, setRecentTxCurrentPage] = useState(1);
@@ -4482,6 +4680,10 @@
       const [isSettlementModalOpen, setIsSettlementModalOpen] = useState(false);
       const [editingTx, setEditingTx] = useState(null);
       const [toastMessage, setToastMessage] = useState(null);
+      const [toastType, setToastType] = useState('success');
+      const toastTimerRef = React.useRef(null);
+      const [exportingModulePdf, setExportingModulePdf] = useState('');
+      const exportingModulePdfRef = React.useRef(false);
       const [confirmDialog, setConfirmDialog] = useState(null);
       const [features, setFeatures] = useState({ feature_delete_repayment: true });
       const [resetPwModal, setResetPwModal] = useState(null); // { password, error, busy }
@@ -4680,6 +4882,7 @@
       });
 
       const [loanFilter, setLoanFilter] = useState('all'); // 'all' | 'active'
+      const [loanSortOrder, setLoanSortOrder] = useState('desc'); // 'desc' Newest First default, 'asc' Oldest First
       const [allowAdditionalLoan, setAllowAdditionalLoan] = useState(false);
 
       // Check if person name already exists in loans (exclude partners Sarwar and Wazham)
@@ -4772,10 +4975,33 @@
         localStorage.setItem('ordercenter_usd_rate', exchangeRate.toString());
       }, [exchangeRate]);
 
-      // Toast Notification
-      const triggerToast = (msg) => {
-        setToastMessage(msg);
-        setTimeout(() => setToastMessage(null), 3500);
+      // Toast Notification (accurately distinguishes success vs error — NEVER shows a checkmark on errors!)
+      const triggerToast = (msg, explicitType = 'auto') => {
+        const text = String(msg || '');
+        const resolvedType = explicitType !== 'auto'
+          ? explicitType
+          : (/^(error|pdf export error|retry failed|failed|cannot|can't|insufficient|invalid)/i.test(text) || /blocked\.?$/i.test(text)
+            ? 'error'
+            : 'success');
+        setToastType(resolvedType);
+        setToastMessage(text);
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToastMessage(null), resolvedType === 'error' ? 5000 : 3500);
+      };
+
+      const handleExportModulePdf = async (moduleName, sort = 'desc') => {
+        if (exportingModulePdfRef.current) return;
+        exportingModulePdfRef.current = true;
+        setExportingModulePdf(moduleName);
+        try {
+          const filename = await api.downloadModuleReportPdf(moduleName, { sort });
+          triggerToast(`PDF report downloaded: ${filename}`, 'success');
+        } catch (err) {
+          triggerToast(`PDF Export Error: ${err.message}`, 'error');
+        } finally {
+          exportingModulePdfRef.current = false;
+          setExportingModulePdf('');
+        }
       };
 
       // Currency Helpers
@@ -5045,13 +5271,13 @@
           }
 
           return searchMatch && accountMatch && partnerMatch && typeMatch && dateMatch;
-        }).sort((a, b) => new Date(b.date) - new Date(a.date));
-      }, [transactions, searchQuery, selectedAccountFilter, selectedPartnerFilter, selectedTypeFilter, dateFilter]);
+        }).sort((a, b) => compareFinancialRecords(a, b, txSortOrder));
+      }, [transactions, searchQuery, selectedAccountFilter, selectedPartnerFilter, selectedTypeFilter, dateFilter, txSortOrder]);
 
-      // Reset transaction page to 1 on filter or search changes
+      // Reset transaction page to 1 on filter, search, or sort changes
       useEffect(() => {
         setTxCurrentPage(1);
-      }, [searchQuery, selectedAccountFilter, selectedPartnerFilter, selectedTypeFilter, dateFilter]);
+      }, [searchQuery, selectedAccountFilter, selectedPartnerFilter, selectedTypeFilter, dateFilter, txSortOrder]);
 
       const totalTxPages = Math.max(1, Math.ceil(filteredTransactions.length / TXS_PER_PAGE));
 
@@ -5092,9 +5318,9 @@
         return pages;
       };
 
-      // Dashboard Recent Transactions Pagination
+      // Dashboard Recent Transactions Pagination (Newest First across entire dataset before pagination)
       const sortedRecentTransactions = useMemo(() => {
-        return [...transactions].sort((a, b) => new Date(b.date) - new Date(a.date));
+        return [...transactions].sort((a, b) => compareFinancialRecords(a, b, 'desc'));
       }, [transactions]);
 
       const totalRecentTxPages = Math.max(1, Math.ceil(sortedRecentTransactions.length / RECENT_TXS_PER_PAGE));
@@ -5221,6 +5447,7 @@
             setTransactions((prev) => prev.map((t) => (t.id === editingTx.id ? savedTx : t)));
             triggerToast(lang === 'ku' ? 'تۆمارەکە نوێکرایەوە' : 'Transaction updated!');
             closeTxModal();
+            loadServerData({ force: true });
           } finally {
             isSubmittingRef.current = false;
           }
@@ -5497,6 +5724,7 @@
             setEditingLoan(null);
             setIsLoanModalOpen(false);
             triggerToast(lang === 'ku' ? 'تۆماری قەرزەکە بە سەرکەوتوویی نوێکرایەوە' : 'Loan record updated successfully!');
+            loadServerData({ force: true });
           } finally {
             isSubmittingRef.current = false;
           }
@@ -5690,6 +5918,7 @@
             setTransactions(prev => prev.filter(t => !removedTx.includes(t.id)));
             triggerToast(lang === 'ku' ? 'تۆماری قەرزەکە سڕایەوە' : 'Loan record removed.');
             setConfirmDialog(null);
+            loadServerData({ force: true });
           }
         });
       };
@@ -5712,6 +5941,7 @@
             setTransactions((prev) => prev.filter((t) => t.id !== id));
             triggerToast(lang === 'ku' ? 'تۆمارەکە سڕایەوە' : 'Transaction removed.');
             setConfirmDialog(null);
+            loadServerData({ force: true });
           }
         });
       };
@@ -5751,6 +5981,7 @@
             }
             triggerToast(lang === 'ku' ? 'پارەدانەوەکە سڕایەوە' : 'Repayment removed.');
             setConfirmDialog(null);
+            loadServerData({ force: true });
           }
         });
       };
@@ -6186,8 +6417,20 @@
 
           {/* Toast Notification */}
           {toastMessage && (
-            <div className={`fixed bottom-6 ${isRtl ? 'left-6' : 'right-6'} z-[70] flex items-center gap-3 px-4 py-3 rounded-2xl bg-zinc-900 text-white shadow-2xl border border-zinc-700 animate-bounce`}>
-              <Icon name="check" className="w-4 h-4 text-emerald-400" />
+            <div
+              data-testid="erp-toast"
+              data-toast-type={toastType}
+              className={`fixed bottom-6 ${isRtl ? 'left-6' : 'right-6'} z-[80] flex items-center gap-3 px-4 py-3 rounded-2xl text-white shadow-2xl border max-w-md ${
+                toastType === 'error'
+                  ? 'bg-rose-950 border-rose-500/70'
+                  : 'bg-zinc-900 border-zinc-700'
+              }`}
+            >
+              {toastType === 'error' ? (
+                <Icon name="alert-triangle" className="w-4 h-4 text-rose-400 shrink-0" />
+              ) : (
+                <Icon name="check" className="w-4 h-4 text-emerald-400 shrink-0" />
+              )}
               <span className="text-sm font-semibold">{toastMessage}</span>
             </div>
           )}
@@ -6216,25 +6459,29 @@
           )}
 
           {confirmDialog && (
-            <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-              <div className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 p-6 shadow-2xl space-y-4">
+            <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" data-testid="confirm-dialog">
+              <div className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 shadow-2xl space-y-4">
                 <div className="flex items-center gap-3">
-                  <div className="p-2.5 rounded-xl bg-amber-100 text-amber-700">
+                  <div className="p-2.5 rounded-xl bg-amber-100 text-amber-700 shrink-0">
                     <Icon name="alert-circle" className="w-5 h-5" />
                   </div>
                   <h3 className="text-base font-bold text-slate-900">{confirmDialog.title}</h3>
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">{confirmDialog.message}</p>
-                <div className="flex items-center justify-end gap-2 pt-2">
+                <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center sm:justify-end gap-2 pt-2">
                   <button
+                    type="button"
                     onClick={() => setConfirmDialog(null)}
-                    className="px-3.5 py-2 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl"
+                    data-testid="confirm-dialog-cancel"
+                    className="min-h-[40px] px-4 py-2 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition touch-manipulation"
                   >
                     {t.cancel}
                   </button>
                   <button
+                    type="button"
                     onClick={confirmDialog.onConfirm}
-                    className={`px-4 py-2 text-xs font-bold text-white rounded-xl shadow-sm ${confirmDialog.confirmColor}`}
+                    data-testid="confirm-dialog-confirm"
+                    className={`min-h-[40px] px-4 py-2 text-xs font-bold text-white rounded-xl shadow-sm transition touch-manipulation ${confirmDialog.confirmColor}`}
                   >
                     {confirmDialog.confirmLabel}
                   </button>
@@ -7515,7 +7762,9 @@
 
                   {/* Previous Installments on this Loan */}
                   {(() => {
-                    const thisLoanRepayments = loanRepayments.filter(r => r.loanId === viewingLoan.id);
+                    const thisLoanRepayments = loanRepayments
+                      .filter(r => r.loanId === viewingLoan.id)
+                      .sort((a, b) => compareFinancialRecords(a, b, 'desc'));
                     if (thisLoanRepayments.length === 0) return null;
                     return (
                       <div className="col-span-2 p-3.5 rounded-2xl bg-indigo-50/50 border border-indigo-100 space-y-2">
@@ -7558,7 +7807,7 @@
                   })()}
                 </div>
 
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-100">
                   {isAdmin && (
                     <button
                       type="button"
@@ -7567,7 +7816,8 @@
                         setViewingLoan(null);
                         openEditLoanModal(targetLoan);
                       }}
-                      className="px-3.5 py-2 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition flex items-center gap-1.5"
+                      data-testid="loan-detail-edit-btn"
+                      className="min-h-[38px] px-3.5 py-2 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition flex items-center gap-1.5 touch-manipulation"
                     >
                       <Icon name="edit-3" className="w-3.5 h-3.5" />
                       <span>{lang === 'ku' ? 'دەستکاریکردن' : 'Edit'}</span>
@@ -7581,7 +7831,7 @@
                         setViewingLoan(null);
                         openLoanModal(targetLoan.partner, targetLoan.direction, targetLoan.personName, true);
                       }}
-                      className="px-3.5 py-2 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 rounded-xl transition flex items-center gap-1.5 border border-emerald-200"
+                      className="min-h-[38px] px-3.5 py-2 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 rounded-xl transition flex items-center gap-1.5 border border-emerald-200 touch-manipulation"
                     >
                       <Icon name="plus-circle" className="w-3.5 h-3.5 text-emerald-600" />
                       <span>{viewingLoan.direction === 'borrowed' ? (lang === 'ku' ? 'قەرزی زیاتر' : 'Borrow More') : (lang === 'ku' ? 'دانی زیاتر' : 'Give More')}</span>
@@ -7595,16 +7845,31 @@
                         setViewingLoan(null);
                         openRepayModal(targetLoan);
                       }}
-                      className="px-3.5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs transition flex items-center gap-1.5"
+                      className="min-h-[38px] px-3.5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs transition flex items-center gap-1.5 touch-manipulation"
                     >
                       <Icon name="arrow-left-right" className="w-3.5 h-3.5" />
                       <span>{lang === 'ku' ? 'دانەوە / گەڕاندنەوە' : 'Pay Back'}</span>
                     </button>
                   )}
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetId = viewingLoan.id;
+                        setViewingLoan(null);
+                        handleDeleteLoan(targetId);
+                      }}
+                      data-testid="loan-detail-delete-btn"
+                      className="min-h-[38px] px-3.5 py-2 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-xl transition flex items-center gap-1.5 touch-manipulation"
+                    >
+                      <Icon name="trash-2" className="w-3.5 h-3.5" />
+                      <span>{lang === 'ku' ? 'سڕینەوە' : 'Delete'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setViewingLoan(null)}
-                    className="px-4 py-2 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition"
+                    className="min-h-[38px] px-4 py-2 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition touch-manipulation"
                   >
                     {t.cancel || 'Close'}
                   </button>
@@ -7616,8 +7881,12 @@
           {/* Modal: Dedicated Person Statement & Loan History Page */}
           {selectedPerson && (() => {
             const normPerson = selectedPerson.trim().toLowerCase();
-            const personLoans = loans.filter(l => (l.personName || '').trim().toLowerCase() === normPerson);
-            const personRepayments = loanRepayments.filter(r => (r.personName || '').trim().toLowerCase() === normPerson);
+            const personLoans = loans
+              .filter(l => (l.personName || '').trim().toLowerCase() === normPerson)
+              .sort((a, b) => compareFinancialRecords(a, b, 'desc'));
+            const personRepayments = loanRepayments
+              .filter(r => (r.personName || '').trim().toLowerCase() === normPerson)
+              .sort((a, b) => compareFinancialRecords(a, b, 'desc'));
 
             const totalBorrowed = personLoans.filter(l => l.direction === 'borrowed').reduce((acc, l) => acc + toIQD(l), 0);
             const totalGiven = personLoans.filter(l => l.direction === 'given').reduce((acc, l) => acc + toIQD(l), 0);
@@ -7958,8 +8227,8 @@
                                   </div>
                                 </div>
 
-                                <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-200/60">
-                                  <div className="text-right">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between sm:justify-end gap-2.5 sm:gap-3 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-200/60">
+                                  <div className="flex sm:block items-center justify-between text-right">
                                     <div className="text-xs text-slate-400 font-medium">
                                       Original: <span className="font-mono">{formatIQD(toIQD(loan))}</span>
                                     </div>
@@ -7968,12 +8237,12 @@
                                     </div>
                                   </div>
 
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex flex-wrap items-center justify-end gap-1.5">
                                     {/* View details */}
                                     <button
                                       type="button"
                                       onClick={() => setViewingLoan(loan)}
-                                      className="p-1.5 rounded-xl text-indigo-600 hover:text-indigo-800 bg-indigo-50/80 hover:bg-indigo-100 transition shadow-xs"
+                                      className="min-h-[36px] min-w-[36px] p-2 rounded-xl text-indigo-600 hover:text-indigo-800 bg-indigo-50/80 hover:bg-indigo-100 transition shadow-xs inline-flex items-center justify-center touch-manipulation"
                                       title="View Loan Details"
                                     >
                                       <Icon name="eye" className="w-3.5 h-3.5" />
@@ -7985,7 +8254,7 @@
                                         <button
                                           type="button"
                                           onClick={() => openEditLoanModal(loan)}
-                                          className="p-1.5 rounded-xl text-slate-600 hover:text-indigo-600 bg-slate-100 hover:bg-slate-200 transition shadow-xs"
+                                          className="min-h-[36px] min-w-[36px] p-2 rounded-xl text-slate-600 hover:text-indigo-600 bg-slate-100 hover:bg-slate-200 transition shadow-xs inline-flex items-center justify-center touch-manipulation"
                                           title="Edit Loan"
                                         >
                                           <Icon name="edit-3" className="w-3.5 h-3.5" />
@@ -7996,7 +8265,7 @@
                                           <button
                                             type="button"
                                             onClick={() => openRepayModal(loan)}
-                                            className="px-3 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition flex items-center gap-1"
+                                            className="min-h-[36px] px-3 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition flex items-center gap-1 touch-manipulation"
                                             title="Pay back or collect this loan gradually"
                                           >
                                             <Icon name="arrow-left-right" className="w-3.5 h-3.5" />
@@ -8008,7 +8277,7 @@
                                         <button
                                           type="button"
                                           onClick={() => handleDeleteLoan(loan.id)}
-                                          className="p-1.5 rounded-xl text-rose-500 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 transition shadow-xs"
+                                          className="min-h-[36px] min-w-[36px] p-2 rounded-xl text-rose-500 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 transition shadow-xs inline-flex items-center justify-center touch-manipulation"
                                           title="Delete Loan"
                                         >
                                           <Icon name="trash-2" className="w-3.5 h-3.5" />
@@ -8272,10 +8541,41 @@
                   </div>
                 )}
 
-                <div className="flex justify-end pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                  {isAdmin && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = viewingTx;
+                          setViewingTx(null);
+                          openEditTxModal(target);
+                        }}
+                        data-testid="tx-detail-edit-btn"
+                        className="flex-1 sm:flex-none min-h-[40px] px-4 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xs rounded-xl transition inline-flex items-center justify-center gap-1.5 touch-manipulation"
+                      >
+                        <Icon name="edit-3" className="w-3.5 h-3.5" />
+                        <span>{lang === 'ku' ? 'دەستکاریکردن' : 'Edit'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetId = viewingTx.id;
+                          setViewingTx(null);
+                          handleDeleteTx(targetId);
+                        }}
+                        data-testid="tx-detail-delete-btn"
+                        className="flex-1 sm:flex-none min-h-[40px] px-4 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs rounded-xl transition inline-flex items-center justify-center gap-1.5 touch-manipulation"
+                      >
+                        <Icon name="trash-2" className="w-3.5 h-3.5" />
+                        <span>{lang === 'ku' ? 'سڕینەوە' : 'Delete'}</span>
+                      </button>
+                    </>
+                  )}
                   <button
+                    type="button"
                     onClick={() => setViewingTx(null)}
-                    className="w-full sm:w-auto px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl transition"
+                    className="w-full sm:w-auto min-h-[40px] px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl transition touch-manipulation"
                   >
                     {lang === 'ku' ? 'داخستن' : 'Close'}
                   </button>
@@ -8370,30 +8670,48 @@
                 {/* Desktop Quick Actions & Controls */}
                 <div className="hidden sm:flex items-center gap-2.5 shrink-0">
 
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      onClick={() => setIsWhatsAppModalOpen(true)}
-                      data-testid="whatsapp-header-btn"
-                      className={`relative inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-bold shadow-sm transition transform active:scale-95 ${
-                        whatsAppStatus?.connected
-                          ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
-                          : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
-                      }`}
-                      title={whatsAppStatus?.connected ? `WhatsApp Connected (${whatsAppStatus.senderPhoneE164 || '+9647511946651'})` : 'WhatsApp Disconnected — Click to configure'}
-                    >
-                      <WhatsAppLogoIcon className="w-5 h-5 shrink-0" />
-                      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                        <span className={`w-2 h-2 rounded-full ${whatsAppStatus?.connected ? 'bg-[#25D366]' : 'bg-slate-400'}`}></span>
-                        <span>{whatsAppStatus?.connected ? 'Connected' : 'Disconnected'}</span>
-                      </span>
-                      {whatsAppStatus?.stats?.failed > 0 && (
-                        <span className="ml-0.5 px-1.5 py-0.5 text-[10px] font-black rounded-full bg-rose-600 text-white leading-none">
-                          {whatsAppStatus.stats.failed}
+                  {isAdmin && (() => {
+                    const st = whatsAppStatus?.connectionStatus || (whatsAppStatus?.connected ? 'connected' : 'disconnected');
+                    const isConn = st === 'connected' || whatsAppStatus?.connected;
+                    const isReconn = !isConn && st === 'reconnecting';
+                    const isAuthReq = !isConn && st === 'auth_required';
+                    const btnCls = isConn
+                      ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                      : isReconn
+                        ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                        : isAuthReq
+                          ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-200'
+                          : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200';
+                    const dotCls = isConn ? 'bg-[#25D366]' : isReconn ? 'bg-amber-400 animate-pulse' : isAuthReq ? 'bg-rose-500' : 'bg-slate-400';
+                    const labelTxt = isConn ? 'Connected' : isReconn ? 'Reconnecting' : isAuthReq ? 'Auth Required' : 'Disconnected';
+                    const badgeCount = (whatsAppStatus?.stats?.failed || 0) + (whatsAppStatus?.stats?.pending || 0);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setIsWhatsAppModalOpen(true)}
+                        data-testid="whatsapp-header-btn"
+                        className={`relative inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-bold shadow-sm transition transform active:scale-95 ${btnCls}`}
+                        title={isConn
+                          ? `WhatsApp Connected (${whatsAppStatus.verifiedDisplayPhone || whatsAppStatus.senderPhoneE164 || '+9647511946651'})`
+                          : isReconn
+                            ? 'WhatsApp Reconnecting Automatically...'
+                            : isAuthReq
+                              ? 'WhatsApp Authentication Required — Click to scan QR code'
+                              : 'WhatsApp Disconnected — Click to configure'}
+                      >
+                        <WhatsAppLogoIcon className="w-5 h-5 shrink-0" />
+                        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                          <span className={`w-2 h-2 rounded-full ${dotCls}`}></span>
+                          <span>{labelTxt}</span>
                         </span>
-                      )}
-                    </button>
-                  )}
+                        {badgeCount > 0 && (
+                          <span className={`ml-0.5 px-1.5 py-0.5 text-[10px] font-black rounded-full text-white leading-none ${whatsAppStatus?.stats?.failed > 0 ? 'bg-rose-600' : 'bg-amber-500'}`}>
+                            {badgeCount}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })()}
 
                   {isAdmin && (
                     <button
@@ -8801,8 +9119,8 @@
                     <>
                       <div className="divide-y divide-slate-100">
                         {paginatedRecentTransactions.map((tx) => (
-                          <div key={tx.id} className="py-3.5 flex items-center justify-between gap-4">
-                            <div className="flex items-center gap-3">
+                          <div key={tx.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
+                            <div className="flex items-center gap-3 min-w-0">
                               <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
                                 tx.type === 'income' ? 'bg-emerald-100 text-emerald-700' :
                                 tx.type === 'expense' ? 'bg-rose-100 text-rose-700' :
@@ -8815,38 +9133,74 @@
                                   tx.type === 'withdrawal' ? 'user-check' : 'arrow-left-right'
                                 } className="w-5 h-5" />
                               </div>
-                              <div>
-                                <div className="flex items-center gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
                                   <span className="text-sm font-bold text-slate-800">{tx.category}</span>
                                   <span className="text-[11px] font-mono text-slate-400">#{tx.refNumber || tx.id}</span>
                                 </div>
-                                <p className="text-xs text-slate-500 truncate max-w-sm sm:max-w-md">
+                                <p className="text-xs text-slate-500 truncate max-w-full sm:max-w-md">
                                   {tx.notes}
                                 </p>
                               </div>
                             </div>
 
-                            <div className={`${isRtl ? 'text-left' : 'text-right'} shrink-0`}>
-                              <TxAmountDisplay
-                                amount={tx.amount}
-                                currency={tx.currency || 'IQD'}
-                                amountIQD={toIQD(tx)}
-                                exchangeRate={tx.exchangeRate}
-                                sign={tx.type === 'income' ? '+' : tx.type === 'expense' || tx.type === 'withdrawal' ? '-' : ''}
-                                colorClass={
-                                  tx.type === 'income' ? 'text-emerald-600' :
-                                  tx.type === 'expense' || tx.type === 'withdrawal' ? 'text-rose-600' :
-                                  'text-blue-600'
-                                }
-                                align={isRtl ? 'left' : 'right'}
-                                size="sm"
-                                lang={lang}
-                              />
-                              <span className="text-[11px] text-slate-400 block mt-0.5">
-                                {new Date(tx.date).toLocaleDateString()} • {tx.type === 'transfer'
-                                  ? `${getAccountShortName(ACCOUNTS[tx.accountId])} ➔ ${getAccountShortName(ACCOUNTS[tx.toAccountId])}`
-                                  : getAccountShortName(ACCOUNTS[tx.accountId])}
-                              </span>
+                            <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 pl-13 sm:pl-0">
+                              <div className={`${isRtl ? 'text-left' : 'text-left sm:text-right'} shrink-0`}>
+                                <TxAmountDisplay
+                                  amount={tx.amount}
+                                  currency={tx.currency || 'IQD'}
+                                  amountIQD={toIQD(tx)}
+                                  exchangeRate={tx.exchangeRate}
+                                  sign={tx.type === 'income' ? '+' : tx.type === 'expense' || tx.type === 'withdrawal' ? '-' : ''}
+                                  colorClass={
+                                    tx.type === 'income' ? 'text-emerald-600' :
+                                    tx.type === 'expense' || tx.type === 'withdrawal' ? 'text-rose-600' :
+                                    'text-blue-600'
+                                  }
+                                  align={isRtl ? 'left' : 'right'}
+                                  size="sm"
+                                  lang={lang}
+                                />
+                                <span className="text-[11px] text-slate-400 block mt-0.5">
+                                  {new Date(tx.date).toLocaleDateString()} • {tx.type === 'transfer'
+                                    ? `${getAccountShortName(ACCOUNTS[tx.accountId])} ➔ ${getAccountShortName(ACCOUNTS[tx.toAccountId])}`
+                                    : getAccountShortName(ACCOUNTS[tx.accountId])}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setViewingTx(tx)}
+                                  data-testid="recent-tx-view-btn"
+                                  className="min-h-[34px] min-w-[34px] p-1.5 text-slate-500 hover:text-indigo-600 bg-slate-50 hover:bg-indigo-50 rounded-lg transition inline-flex items-center justify-center touch-manipulation"
+                                  title="View Record"
+                                >
+                                  <Icon name="eye" className="w-3.5 h-3.5" />
+                                </button>
+                                {isAdmin && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditTxModal(tx)}
+                                      data-testid="recent-tx-edit-btn"
+                                      className="min-h-[34px] min-w-[34px] p-1.5 text-slate-500 hover:text-indigo-600 bg-slate-50 hover:bg-slate-200 rounded-lg transition inline-flex items-center justify-center touch-manipulation"
+                                      title="Edit"
+                                    >
+                                      <Icon name="edit-3" className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteTx(tx.id)}
+                                      data-testid="recent-tx-delete-btn"
+                                      className="min-h-[34px] min-w-[34px] p-1.5 text-rose-500 hover:text-rose-700 bg-rose-50/70 hover:bg-rose-100 rounded-lg transition inline-flex items-center justify-center touch-manipulation"
+                                      title="Delete"
+                                    >
+                                      <Icon name="trash-2" className="w-3.5 h-3.5" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
                             </div>
                           </div>
                         ))}
@@ -8966,6 +9320,16 @@
                           <Icon name="printer" className="w-4 h-4" />
                         </button>
                         <button
+                          type="button"
+                          disabled={exportingModulePdf === 'all_ledger'}
+                          onClick={() => handleExportModulePdf('all_ledger', txSortOrder)}
+                          className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 text-xs font-bold text-white bg-[#711612] hover:bg-[#5A0E0B] rounded-xl transition shadow-sm disabled:opacity-60"
+                          title="Export All Accounts Consolidated PDF"
+                        >
+                          <Icon name="file-text" className="w-4 h-4" />
+                          <span>{exportingModulePdf === 'all_ledger' ? 'Generating...' : 'Export PDF'}</span>
+                        </button>
+                        <button
                           onClick={exportCSV}
                           className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 text-xs font-bold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl transition shadow-sm"
                         >
@@ -9055,21 +9419,33 @@
                       <h3 className="text-sm sm:text-base font-bold text-slate-800">{t.masterLedger}</h3>
                       <p className="text-[11px] sm:text-xs text-slate-400">{t.displayingRecords}: {filteredTransactions.length}</p>
                     </div>
-                    {isAdmin && transactions.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
-                        onClick={() => {
-                          setDeleteAllStep(1);
-                          setDeleteAllPassword('');
-                          setDeleteAllError('');
-                          setIsDeleteAllModalOpen(true);
-                        }}
-                        className="w-full sm:w-auto justify-center text-xs font-bold text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 px-3 py-2 sm:py-1.5 rounded-xl border border-rose-200 transition flex items-center gap-1.5"
-                        title={lang === 'ku' ? 'سڕینەوەی هەموو تۆمارەکان' : 'Wipe All Transactions'}
+                        type="button"
+                        data-testid="master-ledger-sort-toggle"
+                        onClick={() => setTxSortOrder(prev => prev === 'desc' ? 'asc' : 'desc')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition touch-manipulation"
+                        title="Switch transaction display order"
                       >
-                        <Icon name="trash-2" className="w-3.5 h-3.5" />
-                        <span>{lang === 'ku' ? 'سڕینەوەی هەموو تۆمارەکان' : 'Wipe All Transactions'}</span>
+                        <Icon name="arrow-up-down" className="w-3.5 h-3.5" />
+                        <span>{txSortOrder === 'desc' ? 'Newest First' : 'Oldest First'}</span>
                       </button>
-                    )}
+                      {isAdmin && transactions.length > 0 && (
+                        <button
+                          onClick={() => {
+                            setDeleteAllStep(1);
+                            setDeleteAllPassword('');
+                            setDeleteAllError('');
+                            setIsDeleteAllModalOpen(true);
+                          }}
+                          className="w-full sm:w-auto justify-center text-xs font-bold text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 px-3 py-2 sm:py-1.5 rounded-xl border border-rose-200 transition flex items-center gap-1.5"
+                          title={lang === 'ku' ? 'سڕینەوەی هەموو تۆمارەکان' : 'Wipe All Transactions'}
+                        >
+                          <Icon name="trash-2" className="w-3.5 h-3.5" />
+                          <span>{lang === 'ku' ? 'سڕینەوەی هەموو تۆمارەکان' : 'Wipe All Transactions'}</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {filteredTransactions.length === 0 ? (
@@ -9180,12 +9556,14 @@
                                 </p>
                               )}
 
-                              <div className="flex items-center justify-between pt-1 border-t border-slate-100/80 text-[11px] text-slate-400">
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100/80 text-[11px] text-slate-400">
                                 <span>{new Date(tx.date).toLocaleDateString()} {new Date(tx.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <button
+                                    type="button"
                                     onClick={() => setViewingTx(tx)}
-                                    className="px-2.5 py-1 text-indigo-600 hover:text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg font-bold text-xs flex items-center gap-1 transition"
+                                    data-testid="ledger-mobile-view-btn"
+                                    className="min-h-[36px] px-3 py-1.5 text-indigo-600 hover:text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl font-bold text-xs flex items-center gap-1 transition touch-manipulation"
                                     title="View Record"
                                   >
                                     <Icon name="eye" className="w-3.5 h-3.5" />
@@ -9194,17 +9572,21 @@
                                   {isAdmin && (
                                     <>
                                       <button
+                                        type="button"
                                         onClick={() => openEditTxModal(tx)}
-                                        className="px-2.5 py-1 text-slate-600 hover:text-indigo-600 bg-slate-100 hover:bg-slate-200 rounded-lg font-bold text-xs flex items-center gap-1"
+                                        data-testid="ledger-mobile-edit-btn"
+                                        className="min-h-[36px] px-3 py-1.5 text-slate-700 hover:text-indigo-600 bg-slate-100 hover:bg-slate-200 rounded-xl font-bold text-xs flex items-center gap-1 transition touch-manipulation"
                                       >
-                                        <Icon name="edit-3" className="w-3 h-3" />
+                                        <Icon name="edit-3" className="w-3.5 h-3.5" />
                                         <span>Edit</span>
                                       </button>
                                       <button
+                                        type="button"
                                         onClick={() => handleDeleteTx(tx.id)}
-                                        className="px-2.5 py-1 text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-lg font-bold text-xs flex items-center gap-1"
+                                        data-testid="ledger-mobile-delete-btn"
+                                        className="min-h-[36px] px-3 py-1.5 text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-xl font-bold text-xs flex items-center gap-1 transition touch-manipulation"
                                       >
-                                        <Icon name="trash-2" className="w-3 h-3" />
+                                        <Icon name="trash-2" className="w-3.5 h-3.5" />
                                         <span>Delete</span>
                                       </button>
                                     </>
@@ -9424,14 +9806,25 @@
                       {t.partnersHeaderSub}
                     </p>
                   </div>
-                  {isAdmin && (
+                  <div className="flex items-center gap-2 flex-wrap">
                     <button
-                      onClick={() => setIsSettlementModalOpen(true)}
-                      className="px-4 py-2.5 bg-white text-purple-950 font-black text-xs rounded-xl shadow-lg hover:bg-purple-50 transition"
+                      type="button"
+                      disabled={exportingModulePdf === 'partners'}
+                      onClick={() => handleExportModulePdf('partners', loanSortOrder)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-white/15 hover:bg-white/25 text-white border border-white/25 font-black text-xs rounded-xl transition disabled:opacity-60"
                     >
-                      {t.configureSimulate}
+                      <Icon name="file-text" className="w-3.5 h-3.5" />
+                      <span>{exportingModulePdf === 'partners' ? 'Generating PDF...' : 'Export PDF'}</span>
                     </button>
-                  )}
+                    {isAdmin && (
+                      <button
+                        onClick={() => setIsSettlementModalOpen(true)}
+                        className="px-4 py-2.5 bg-white text-purple-950 font-black text-xs rounded-xl shadow-lg hover:bg-purple-50 transition"
+                      >
+                        {t.configureSimulate}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -9598,6 +9991,18 @@
                         <span>{lang === 'ku' ? 'تۆماری کەسەکان' : 'Persons Directory'} ({Array.from(new Set(loans.map(l => (l.personName || '').trim()).filter(Boolean))).length})</span>
                       </button>
 
+                      {/* Sort toggle: Newest First / Oldest First */}
+                      <button
+                        type="button"
+                        data-testid="loans-sort-toggle"
+                        onClick={() => setLoanSortOrder(prev => prev === 'desc' ? 'asc' : 'desc')}
+                        className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 transition flex items-center gap-1.5 touch-manipulation"
+                        title="Switch loans display order"
+                      >
+                        <Icon name="arrow-up-down" className="w-3.5 h-3.5" />
+                        <span>{loanSortOrder === 'desc' ? 'Newest First' : 'Oldest First'}</span>
+                      </button>
+
                       {/* Filter tabs: All and Active */}
                       <div className="flex items-center bg-slate-100 p-1 rounded-xl text-xs font-bold text-slate-600">
                         <button
@@ -9631,7 +10036,10 @@
                         </p>
                       </div>
                     ) : (
-                      loans.filter(l => loanFilter === 'all' ? true : l.status === loanFilter).map((loan) => {
+                      [...loans]
+                        .filter(l => loanFilter === 'all' ? true : l.status === loanFilter)
+                        .sort((a, b) => compareFinancialRecords(a, b, loanSortOrder))
+                        .map((loan) => {
                         const isBorrowed = loan.direction === 'borrowed';
                         const isPaid = loan.status === 'paid' || loan.remainingAmount <= 0;
                         const acc = ACCOUNTS[loan.accountId];
@@ -9714,8 +10122,8 @@
                               </div>
                             </div>
 
-                            <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-200/60">
-                              <div className={isRtl ? 'text-left' : 'text-right'}>
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between sm:justify-end gap-2.5 sm:gap-3 shrink-0 pt-2.5 sm:pt-0 border-t sm:border-t-0 border-slate-200/60">
+                              <div className={`flex sm:block items-center justify-between ${isRtl ? 'text-left' : 'text-right'}`}>
                                 <div className="text-xs text-slate-400 font-medium">
                                   {lang === 'ku' ? 'بڕی قەرز:' : 'Original:'} <span className="font-mono">{formatIQD(toIQD(loan))}</span>
                                 </div>
@@ -9724,12 +10132,13 @@
                                 </div>
                               </div>
 
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center justify-end gap-1.5">
                                 {/* Eye button (View Details) */}
                                 <button
                                   type="button"
                                   onClick={() => setViewingLoan(loan)}
-                                  className="p-1.5 rounded-xl text-indigo-600 hover:text-indigo-800 bg-indigo-50/80 hover:bg-indigo-100 transition shadow-xs"
+                                  data-testid="loan-row-view-btn"
+                                  className="min-h-[36px] min-w-[36px] p-2 rounded-xl text-indigo-600 hover:text-indigo-800 bg-indigo-50/80 hover:bg-indigo-100 transition shadow-xs inline-flex items-center justify-center touch-manipulation"
                                   title={lang === 'ku' ? 'بینینی وردەکاری' : 'View Loan Details'}
                                 >
                                   <Icon name="eye" className="w-3.5 h-3.5" />
@@ -9741,7 +10150,7 @@
                                     <button
                                       type="button"
                                       onClick={() => openLoanModal(loan.partner, loan.direction, loan.personName, true)}
-                                      className="p-1.5 px-2.5 rounded-xl text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/60 transition shadow-xs flex items-center justify-center font-black text-sm"
+                                      className="min-h-[36px] min-w-[36px] p-2 px-2.5 rounded-xl text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/60 transition shadow-xs flex items-center justify-center font-black text-sm touch-manipulation"
                                       title={isBorrowed ? (lang === 'ku' ? `وەرگرتنی قەرزی زیاتر لە ${loan.personName}` : `Borrow more from ${loan.personName}`) : (lang === 'ku' ? `پێدانی قەرزی زیاتر بە ${loan.personName}` : `Give more loan to ${loan.personName}`)}
                                     >
                                       <Icon name="plus" className="w-3.5 h-3.5" />
@@ -9751,7 +10160,8 @@
                                     <button
                                       type="button"
                                       onClick={() => openEditLoanModal(loan)}
-                                      className="p-1.5 rounded-xl text-slate-600 hover:text-indigo-600 bg-slate-100 hover:bg-slate-200 transition shadow-xs"
+                                      data-testid="loan-row-edit-btn"
+                                      className="min-h-[36px] min-w-[36px] p-2 rounded-xl text-slate-600 hover:text-indigo-600 bg-slate-100 hover:bg-slate-200 transition shadow-xs inline-flex items-center justify-center touch-manipulation"
                                       title={lang === 'ku' ? 'دەستکاریکردن' : 'Edit Loan'}
                                     >
                                       <Icon name="edit-3" className="w-3.5 h-3.5" />
@@ -9762,7 +10172,7 @@
                                       <button
                                         type="button"
                                         onClick={() => openRepayModal(loan)}
-                                        className="px-3 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition flex items-center gap-1"
+                                        className="min-h-[36px] px-3 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition flex items-center gap-1 touch-manipulation"
                                         title="Pay back or collect this loan"
                                       >
                                         <Icon name="arrow-left-right" className="w-3.5 h-3.5" />
@@ -9774,7 +10184,8 @@
                                     <button
                                       type="button"
                                       onClick={() => handleDeleteLoan(loan.id)}
-                                      className="p-1.5 rounded-xl text-rose-500 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 transition shadow-xs"
+                                      data-testid="loan-row-delete-btn"
+                                      className="min-h-[36px] min-w-[36px] p-2 rounded-xl text-rose-500 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 transition shadow-xs inline-flex items-center justify-center touch-manipulation"
                                       title={lang === 'ku' ? 'سڕینەوەی قەرز' : 'Delete Loan'}
                                     >
                                       <Icon name="trash-2" className="w-3.5 h-3.5" />
@@ -9803,9 +10214,20 @@
                       <h3 className="text-base font-bold text-slate-800">{t.liquidityDistTitle}</h3>
                       <p className="text-xs text-slate-500">{t.liquidityDistSub}</p>
                     </div>
-                    <div className={isRtl ? 'text-left' : 'text-right'}>
-                      <span className="text-xs text-slate-400 font-semibold">{t.totalLiquidity}</span>
-                      <p className="text-base font-black text-slate-900">{formatIQD(totalConsolidatedLiquidity)}</p>
+                    <div className="flex items-center gap-4 flex-wrap">
+                      <div className={isRtl ? 'text-left' : 'text-right'}>
+                        <span className="text-xs text-slate-400 font-semibold">{t.totalLiquidity}</span>
+                        <p className="text-base font-black text-slate-900">{formatIQD(totalConsolidatedLiquidity)}</p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={exportingModulePdf === 'analytics'}
+                        onClick={() => handleExportModulePdf('analytics')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#711612] hover:bg-[#5A0E0B] rounded-xl transition shadow-sm disabled:opacity-60"
+                      >
+                        <Icon name="file-text" className="w-3.5 h-3.5" />
+                        <span>{exportingModulePdf === 'analytics' ? 'Generating PDF...' : 'Export PDF'}</span>
+                      </button>
                     </div>
                   </div>
 
@@ -10164,7 +10586,118 @@
                     </button>
                   </div>
 
-                  <div className="overflow-x-auto rounded-2xl border border-slate-100">
+                  {/* Mobile User Cards (< md) */}
+                  <div className="md:hidden space-y-3" data-testid="users-mobile-list">
+                    {users.map((u) => {
+                      const isSelf = u.id === currentUser?.id;
+                      return (
+                        <div key={u.id} className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 space-y-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-black text-white text-xs shrink-0 ${
+                                u.role === 'admin' ? 'bg-[#711612]' : 'bg-[#AB7431]'
+                              }`}>
+                                {u.name.charAt(0).toUpperCase()}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="font-bold text-slate-900 text-xs flex items-center gap-1.5 flex-wrap">
+                                  <span className="truncate">{u.name}</span>
+                                  {isSelf && (
+                                    <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-slate-200 text-slate-700">You</span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-400 font-mono">@{u.username}</div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleUserStatus(u.id)}
+                              disabled={isSelf}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold transition shrink-0 touch-manipulation ${
+                                u.active
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-rose-50 text-rose-700 border border-rose-200'
+                              } ${isSelf ? 'opacity-70 cursor-not-allowed' : ''}`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${u.active ? 'bg-emerald-500' : 'bg-rose-500'}`}></span>
+                              <span>{u.active ? 'Active' : 'Suspended'}</span>
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            {u.role === 'admin' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FDF2F2] text-[#711612] border border-[#F8C8C6] font-bold text-[10px] uppercase">
+                                <Icon name="shield" className="w-3 h-3 text-[#711612]" />
+                                Administrator
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FDF9F2] text-[#8A5825] border border-[#F4E0BB] font-bold text-[10px] uppercase">
+                                <Icon name="user" className="w-3 h-3 text-[#AB7431]" />
+                                Staff User
+                              </span>
+                            )}
+                            <span className="px-2 py-0.5 rounded-lg bg-slate-100 font-semibold text-slate-700">{u.partner || 'General'}</span>
+                            {u.phone && (
+                              <span className="inline-flex items-center gap-1 font-mono font-bold text-slate-700 bg-white px-2 py-0.5 rounded-lg border border-slate-200">
+                                <Icon name="phone" className="w-3 h-3 text-slate-400" />
+                                <span>{u.phone}</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-200/70">
+                            <button
+                              type="button"
+                              onClick={() => setEditPhoneModal({
+                                isOpen: true,
+                                id: u.id,
+                                username: u.username,
+                                name: u.name,
+                                role: u.role,
+                                phone: u.phone || ''
+                              })}
+                              data-testid="user-mobile-edit-phone-btn"
+                              className="min-h-[36px] px-3 py-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-xl inline-flex items-center gap-1.5 transition touch-manipulation"
+                            >
+                              <Icon name="phone" className="w-3.5 h-3.5" />
+                              <span>{u.phone ? 'Edit Phone' : 'Add Phone'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowResetPassword(false);
+                                setResetPasswordModal({
+                                  isOpen: true,
+                                  username: u.username,
+                                  name: u.name,
+                                  newPassword: ''
+                                });
+                              }}
+                              data-testid="user-mobile-reset-pw-btn"
+                              className="min-h-[36px] px-3 py-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl inline-flex items-center gap-1.5 transition touch-manipulation"
+                            >
+                              <Icon name="key" className="w-3.5 h-3.5" />
+                              <span>Password</span>
+                            </button>
+                            {!isSelf && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteUser(u.id)}
+                                data-testid="user-mobile-delete-btn"
+                                className="min-h-[36px] px-3 py-1.5 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-xl inline-flex items-center gap-1.5 transition touch-manipulation"
+                              >
+                                <Icon name="trash-2" className="w-3.5 h-3.5" />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop Users Table (md and up) */}
+                  <div className="hidden md:block overflow-x-auto rounded-2xl border border-slate-100">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider text-[10px]">
                         <tr>

@@ -136,6 +136,20 @@ db.exec(`
     confirmed_at TEXT NOT NULL,
     idempotency_key TEXT
   );
+
+  CREATE TABLE IF NOT EXISTS admin_audit_log (
+    id TEXT PRIMARY KEY,
+    admin_id TEXT NOT NULL,
+    admin_name TEXT NOT NULL,
+    admin_username TEXT DEFAULT '',
+    action_type TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    previous_values_json TEXT DEFAULT '{}',
+    updated_values_json TEXT DEFAULT '{}',
+    metadata_json TEXT DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
 `);
 
 // High-entropy collision-proof ID generator (prevents clashing saves from colliding)
@@ -153,6 +167,8 @@ try { db.exec("ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''"); } catch (e)
 try { db.exec("ALTER TABLE loan_repayments ADD COLUMN idempotency_key TEXT"); } catch (e) {}
 try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_loan_rep_idempotency ON loan_repayments(idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''"); } catch (e) {}
 try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_financial_audit_idempotency ON financial_audit_log(idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''"); } catch (e) {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_admin_audit_created_at ON admin_audit_log(created_at DESC)"); } catch (e) {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_admin_audit_entity ON admin_audit_log(entity_type, entity_id)"); } catch (e) {}
 
 // Phone number normalization helper (no fixed length limit; must contain at least one digit)
 function formatPhoneNumber(input) {
@@ -685,9 +701,9 @@ module.exports = {
     db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
   },
 
-  // Transactions
+  // Transactions (Newest First with deterministic created_at & id tie-breakers)
   getAllTransactions: () => {
-    return db.prepare('SELECT * FROM transactions ORDER BY date DESC, created_at DESC').all().map(mapTxRow);
+    return db.prepare('SELECT * FROM transactions ORDER BY date DESC, created_at DESC, id DESC').all().map(mapTxRow);
   },
 
   // Low-level insert of an already-normalised transaction (no auto-booking)
@@ -804,9 +820,9 @@ module.exports = {
     return true;
   },
 
-  // Loans DB Operations
+  // Loans DB Operations (Newest First with deterministic created_at & id tie-breakers)
   getAllLoans: () => {
-    return db.prepare('SELECT * FROM loans ORDER BY date DESC, created_at DESC').all().map(l => ({
+    return db.prepare('SELECT * FROM loans ORDER BY date DESC, created_at DESC, id DESC').all().map(l => ({
       id: l.id,
       direction: l.direction,
       partner: l.partner,
@@ -985,9 +1001,9 @@ module.exports = {
     return true;
   },
 
-  // Loan Repayments (Installments & Partial Payments)
+  // Loan Repayments (Newest First with deterministic created_at & id tie-breakers)
   getAllLoanRepayments: () => {
-    return db.prepare('SELECT * FROM loan_repayments ORDER BY date DESC, created_at DESC').all().map(r => ({
+    return db.prepare('SELECT * FROM loan_repayments ORDER BY date DESC, created_at DESC, id DESC').all().map(r => ({
       id: r.id,
       loanId: r.loan_id,
       personName: r.person_name,
@@ -1457,5 +1473,74 @@ module.exports = {
   getConfirmationAuditLogs: (limit = 100) => {
     const lim = Math.min(500, Math.max(1, Number(limit) || 100));
     return db.prepare('SELECT * FROM financial_audit_log ORDER BY confirmed_at DESC LIMIT ?').all(lim);
+  },
+
+  // Super Admin Edit & Delete Audit Trail (preserves full pre-change / deleted snapshots)
+  recordAdminAudit: (entry = {}) => {
+    const id = generateSecureId('AAUD');
+    const createdAt = entry.createdAt || new Date().toISOString();
+    const safeJson = (val) => {
+      try {
+        return JSON.stringify(val === undefined ? null : val);
+      } catch (_) {
+        return '{}';
+      }
+    };
+    try {
+      db.prepare(`
+        INSERT INTO admin_audit_log (
+          id, admin_id, admin_name, admin_username,
+          action_type, entity_type, entity_id,
+          previous_values_json, updated_values_json, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        String(entry.adminId || 'unknown'),
+        String(entry.adminName || 'Admin'),
+        String(entry.adminUsername || ''),
+        String(entry.actionType || 'edit'),
+        String(entry.entityType || 'record'),
+        String(entry.entityId || ''),
+        safeJson(entry.previousValues || null),
+        safeJson(entry.updatedValues || null),
+        safeJson(entry.metadata || {}),
+        createdAt
+      );
+    } catch (err) {
+      console.warn('[ADMIN AUDIT] Could not write audit row:', err.message);
+    }
+    return id;
+  },
+
+  getAdminAuditLogs: ({ entityType = '', actionType = '', limit = 100 } = {}) => {
+    const lim = Math.min(500, Math.max(1, Number(limit) || 100));
+    const where = [];
+    const params = [];
+    if (entityType) {
+      where.push('entity_type = ?');
+      params.push(String(entityType));
+    }
+    if (actionType) {
+      where.push('action_type = ?');
+      params.push(String(actionType));
+    }
+    const sql = `SELECT * FROM admin_audit_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT ?`;
+    params.push(lim);
+    return db.prepare(sql).all(...params).map(r => {
+      const parse = (s) => { try { return JSON.parse(s); } catch (_) { return null; } };
+      return {
+        id: r.id,
+        adminId: r.admin_id,
+        adminName: r.admin_name,
+        adminUsername: r.admin_username,
+        actionType: r.action_type,
+        entityType: r.entity_type,
+        entityId: r.entity_id,
+        previousValues: parse(r.previous_values_json),
+        updatedValues: parse(r.updated_values_json),
+        metadata: parse(r.metadata_json),
+        createdAt: r.created_at
+      };
+    });
   }
 };

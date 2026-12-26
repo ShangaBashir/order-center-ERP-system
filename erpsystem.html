@@ -13,7 +13,8 @@
       theme: {
         extend: {
           fontFamily: {
-            sans: ['"Plus Jakarta Sans"', 'Inter', 'Segoe UI', 'sans-serif'],
+            sans: ['"NRT Kurdish"', '"Plus Jakarta Sans"', 'Inter', 'Segoe UI', 'sans-serif'],
+            mono: ['"NRT Kurdish"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace'],
           },
           colors: {
             brand: {
@@ -82,11 +83,28 @@
   <!-- Lucide Icons standalone script -->
   <script src="https://unpkg.com/lucide@latest"></script>
 
+  <!-- Locally Hosted NRT Font for ALL Kurdish & Arabic text -->
+  <link rel="preload" as="font" type="font/ttf" href="/fonts/NRT-Reg.ttf" crossorigin>
   <!-- Google Fonts: Plus Jakarta Sans -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
   <style>
+    @font-face {
+      font-family: 'NRT Kurdish';
+      src: url('/fonts/NRT-Reg.ttf') format('truetype');
+      font-weight: 100 900;
+      font-style: normal;
+      font-display: swap;
+      unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
+    }
+    @font-face {
+      font-family: 'NRT';
+      src: url('/fonts/NRT-Reg.ttf') format('truetype');
+      font-weight: 100 900;
+      font-style: normal;
+      font-display: swap;
+    }
     /* Hide native Edge/Chromium password reveal icon to prevent duplicate eye buttons */
     input[type="password"]::-ms-reveal,
     input[type="password"]::-ms-clear {
@@ -103,12 +121,16 @@
       width: 100%;
     }
     body {
-      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
+      font-family: 'NRT Kurdish', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
     }
-    .font-nrt {
-      font-family: 'Plus Jakarta Sans', sans-serif !important;
+    input, textarea, select, option, button {
+      font-family: 'NRT Kurdish', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+    .font-nrt, [dir="rtl"], [lang="ku"], [lang="ckb"], [lang="ar"] {
+      font-family: 'NRT Kurdish', 'NRT', 'Plus Jakarta Sans', sans-serif !important;
+      letter-spacing: 0;
     }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
