@@ -169,7 +169,11 @@ function classifyMovementType(tx, accountId, linkedLoan, linkedRep) {
 }
 
 function isValidYmd(s) {
-  return /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+  const str = String(s || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const [y, m, d] = str.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
 // ==========================================
@@ -736,7 +740,7 @@ function buildStatementHtml(statement, { generatedBy = '' } = {}) {
       padding: 0;
       background: #ffffff;
       color: #111827;
-      font-family: 'NRT Kurdish', 'Segoe UI', 'Tahoma', 'Arial', 'Noto Sans Arabic', sans-serif;
+      font-family: 'NRT Kurdish', 'Noto Sans Arabic', 'Segoe UI', 'Tahoma', 'Arial', sans-serif;
       font-size: 8.8pt;
       line-height: 1.42;
       -webkit-print-color-adjust: exact;
@@ -1177,7 +1181,36 @@ async function renderStatementPdf(statement, options = {}) {
 // ==========================================
 // PARTNERS, EQUITY & LOANS REPORT PDF
 // ==========================================
-function buildPartnersReportHtml(erpDb, { generatedBy = '', sort = 'desc' } = {}) {
+function buildPartnersReportHtml(erpDb, { generatedBy = '', sort = 'desc', fromDate = '', toDate = '' } = {}) {
+  const from = String(fromDate || '').trim();
+  const to = String(toDate || '').trim();
+  if (from && !isValidYmd(from)) {
+    const err = new Error('Invalid From Date format. Expected YYYY-MM-DD.');
+    err.status = 400;
+    throw err;
+  }
+  if (to && !isValidYmd(to)) {
+    const err = new Error('Invalid To Date format. Expected YYYY-MM-DD.');
+    err.status = 400;
+    throw err;
+  }
+  if (from && to && from > to) {
+    const err = new Error('From Date cannot be later than To Date.');
+    err.status = 400;
+    throw err;
+  }
+  const inDateRange = (item) => {
+    if (!from && !to) return true;
+    const ld = parseMovementTimestamp(item.date, item.createdAt).localDate;
+    if (!ld) return false;
+    if (from && ld < from) return false;
+    if (to && ld > to) return false;
+    return true;
+  };
+  const periodLabel = (from || to)
+    ? `${from || 'Start'} to ${to || 'Latest'}`
+    : 'All Time';
+
   const partners = erpDb.getPartnerAccounting();
   const sortDir = sort === 'asc' ? 1 : -1;
   const compareByMovementTime = (a, b) => {
@@ -1191,8 +1224,8 @@ function buildPartnersReportHtml(erpDb, { generatedBy = '', sort = 'desc' } = {}
     const ib = String(b.id || '');
     return ia === ib ? 0 : (ia < ib ? -1 : 1) * sortDir;
   };
-  const loans = [...erpDb.getAllLoans()].sort(compareByMovementTime);
-  const repayments = [...erpDb.getAllLoanRepayments()].sort(compareByMovementTime);
+  const loans = [...erpDb.getAllLoans()].filter(inDateRange).sort(compareByMovementTime);
+  const repayments = [...erpDb.getAllLoanRepayments()].filter(inDateRange).sort(compareByMovementTime);
   const nowTz = formatInBusinessTz(new Date());
   const generatedAt = `${nowTz.localDate} ${nowTz.localTimeFull}`;
 
@@ -1265,7 +1298,7 @@ function buildPartnersReportHtml(erpDb, { generatedBy = '', sort = 'desc' } = {}
     ${getEmbeddedFontCss()}
     @page { size: A4 portrait; margin: 15mm 13mm 18mm 13mm; }
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 0; background: #ffffff; color: #111827; font-family: 'NRT Kurdish', 'Segoe UI', 'Tahoma', 'Arial', 'Noto Sans Arabic', sans-serif; font-size: 8.8pt; line-height: 1.5; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    body { margin: 0; padding: 0; background: #ffffff; color: #111827; font-family: 'NRT Kurdish', 'Noto Sans Arabic', 'Segoe UI', 'Tahoma', 'Arial', sans-serif; font-size: 8.8pt; line-height: 1.5; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .statement-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1.5px solid #711612; }
     .brand-name { margin: 0; font-size: 16pt; font-weight: 800; color: #711612; }
     .statement-title { margin: 4px 0 0 0; font-size: 10.5pt; font-weight: 600; color: #374151; letter-spacing: 0.6px; text-transform: uppercase; }
@@ -1279,7 +1312,7 @@ function buildPartnersReportHtml(erpDb, { generatedBy = '', sort = 'desc' } = {}
     .p-row { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px solid #f3f4f6; font-size: 8.2pt; }
     .p-row:last-child { border-bottom: none; padding-top: 5px; font-weight: 800; }
     .p-val { font-family: 'Consolas', monospace; font-weight: 700; }
-    .section-title { font-size: 9.2pt; font-weight: 800; color: #711612; text-transform: uppercase; letter-spacing: 0.4px; margin: 14px 0 6px 0; }
+    .section-title { font-size: 9.2pt; font-weight: 800; color: #711612; text-transform: uppercase; letter-spacing: 0.4px; margin: 14px 0 6px 0; break-after: avoid; page-break-after: avoid; }
     table.ledger { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 8.1pt; margin-bottom: 10px; }
     table.ledger thead { display: table-header-group; }
     table.ledger tr { break-inside: avoid; page-break-inside: avoid; }
@@ -1312,6 +1345,8 @@ function buildPartnersReportHtml(erpDb, { generatedBy = '', sort = 'desc' } = {}
       <div class="statement-title">Partners, Equity &amp; Loans Report</div>
     </div>
     <table class="meta-table">
+      <tr><td class="meta-k">Reporting Period</td><td class="meta-v">${escapeHtml(periodLabel)}</td></tr>
+      <tr><td class="meta-k">Display Order</td><td class="meta-v">${sort === 'asc' ? 'Oldest First' : 'Newest First'}</td></tr>
       <tr><td class="meta-k">Reporting Currency</td><td class="meta-v">IQD</td></tr>
       <tr><td class="meta-k">Generated Date</td><td class="meta-v">${escapeHtml(generatedAt)}</td></tr>
       <tr><td class="meta-k">Prepared By</td><td class="meta-v">${escapeHtml(generatedBy || 'Authorized User')}</td></tr>
@@ -1372,30 +1407,26 @@ async function renderPartnersReportPdf(erpDb, options = {}) {
 // ==========================================
 // FINANCIAL ANALYTICS (INCOME & EXPENSE) REPORT PDF
 // ==========================================
-function buildAnalyticsReportHtml(erpDb, { generatedBy = '' } = {}) {
-  const balances = erpDb.allAccountBalances();
-  const totalLiquidity = Object.values(balances).reduce((s, v) => s + (Number(v) || 0), 0);
-  const txs = erpDb.getAllTransactions();
+function buildAnalyticsReportHtml(erpDb, { generatedBy = '', fromDate = '', toDate = '' } = {}) {
+  // Use the single authoritative operating analytics engine from db.js (matches Dashboard UI rules)
+  const analytics = erpDb.getOperatingAnalytics({ fromDate, toDate });
+  const {
+    balances,
+    totalLiquidity,
+    totalRevenue,
+    totalExpenses,
+    netProfit,
+    incomeCats,
+    expenseCats,
+    transactionCount,
+    period,
+    reconciliation
+  } = analytics;
   const nowTz = formatInBusinessTz(new Date());
   const generatedAt = `${nowTz.localDate} ${nowTz.localTimeFull}`;
-
-  let totalRevenue = 0;
-  let totalExpenses = 0;
-  const incomeCats = {};
-  const expenseCats = {};
-
-  for (const tx of txs) {
-    const amt = Number(tx.amountIQD) || 0;
-    const cat = tx.category || 'General Operations';
-    if (tx.type === 'income') {
-      totalRevenue += amt;
-      incomeCats[cat] = (incomeCats[cat] || 0) + amt;
-    } else if (tx.type === 'expense' || tx.type === 'withdrawal') {
-      totalExpenses += amt;
-      expenseCats[cat] = (expenseCats[cat] || 0) + amt;
-    }
-  }
-  const netProfit = totalRevenue - totalExpenses;
+  const periodLabel = period.isFiltered
+    ? `${period.fromDate || 'Start'} to ${period.toDate || 'Latest'}`
+    : 'All Time';
 
   const accountRows = Object.values(ACCOUNT_META).map(acc => {
     const bal = Number(balances[acc.id]) || 0;
@@ -1428,7 +1459,7 @@ function buildAnalyticsReportHtml(erpDb, { generatedBy = '' } = {}) {
     ${getEmbeddedFontCss()}
     @page { size: A4 portrait; margin: 15mm 13mm 18mm 13mm; }
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 0; background: #ffffff; color: #111827; font-family: 'NRT Kurdish', 'Segoe UI', 'Tahoma', 'Arial', 'Noto Sans Arabic', sans-serif; font-size: 8.8pt; line-height: 1.5; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    body { margin: 0; padding: 0; background: #ffffff; color: #111827; font-family: 'NRT Kurdish', 'Noto Sans Arabic', 'Segoe UI', 'Tahoma', 'Arial', sans-serif; font-size: 8.8pt; line-height: 1.5; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .statement-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1.5px solid #711612; }
     .brand-name { margin: 0; font-size: 16pt; font-weight: 800; color: #711612; }
     .statement-title { margin: 4px 0 0 0; font-size: 10.5pt; font-weight: 600; color: #374151; letter-spacing: 0.6px; text-transform: uppercase; }
@@ -1442,7 +1473,7 @@ function buildAnalyticsReportHtml(erpDb, { generatedBy = '' } = {}) {
     .summary-label { font-size: 7pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: #6b7280; margin-bottom: 4px; }
     .summary-box.closing .summary-label, .summary-box.closing .summary-value { color: #711612; }
     .summary-value { font-family: 'Consolas', monospace; font-size: 9.5pt; font-weight: 800; white-space: nowrap; }
-    .section-title { font-size: 9.2pt; font-weight: 800; color: #711612; text-transform: uppercase; letter-spacing: 0.4px; margin: 14px 0 6px 0; }
+    .section-title { font-size: 9.2pt; font-weight: 800; color: #711612; text-transform: uppercase; letter-spacing: 0.4px; margin: 14px 0 6px 0; break-after: avoid; page-break-after: avoid; }
     table.ledger { width: 100%; border-collapse: collapse; font-size: 8.2pt; margin-bottom: 12px; }
     table.ledger thead { display: table-header-group; }
     table.ledger tr { break-inside: avoid; page-break-inside: avoid; }
@@ -1461,8 +1492,9 @@ function buildAnalyticsReportHtml(erpDb, { generatedBy = '' } = {}) {
       <div class="statement-title">Financial Analytics &amp; Income / Expense Report</div>
     </div>
     <table class="meta-table">
+      <tr><td class="meta-k">Reporting Period</td><td class="meta-v">${escapeHtml(periodLabel)}</td></tr>
       <tr><td class="meta-k">Reporting Currency</td><td class="meta-v">IQD</td></tr>
-      <tr><td class="meta-k">Total Transactions</td><td class="meta-v">${txs.length.toLocaleString('en-US')}</td></tr>
+      <tr><td class="meta-k">Total Transactions</td><td class="meta-v">${transactionCount.toLocaleString('en-US')}</td></tr>
       <tr><td class="meta-k">Generated Date</td><td class="meta-v">${escapeHtml(generatedAt)}</td></tr>
       <tr><td class="meta-k">Prepared By</td><td class="meta-v">${escapeHtml(generatedBy || 'Authorized User')}</td></tr>
     </table>
@@ -1470,9 +1502,9 @@ function buildAnalyticsReportHtml(erpDb, { generatedBy = '' } = {}) {
 
   <section class="summary-grid">
     <div class="summary-box closing"><div class="summary-label">Total Liquidity</div><div class="summary-value">${escapeHtml(formatIqdSigned(totalLiquidity))}</div></div>
-    <div class="summary-box"><div class="summary-label">Total Revenue</div><div class="summary-value">${escapeHtml(formatIqdSigned(totalRevenue))}</div></div>
-    <div class="summary-box"><div class="summary-label">Total Expenses</div><div class="summary-value">${escapeHtml(formatIqdSigned(totalExpenses))}</div></div>
-    <div class="summary-box"><div class="summary-label">Net Profit / Loss</div><div class="summary-value ${netProfit < 0 ? 'amt-neg' : ''}">${escapeHtml(formatIqdSigned(netProfit))}</div></div>
+    <div class="summary-box"><div class="summary-label">Operating Revenue</div><div class="summary-value">${escapeHtml(formatIqdSigned(totalRevenue))}</div></div>
+    <div class="summary-box"><div class="summary-label">Operating Expenses</div><div class="summary-value">${escapeHtml(formatIqdSigned(totalExpenses))}</div></div>
+    <div class="summary-box"><div class="summary-label">Operating Net Profit</div><div class="summary-value ${netProfit < 0 ? 'amt-neg' : ''}">${escapeHtml(formatIqdSigned(netProfit))}</div></div>
   </section>
 
   <div class="section-title">Treasury Liquidity by Account</div>
@@ -1483,19 +1515,28 @@ function buildAnalyticsReportHtml(erpDb, { generatedBy = '' } = {}) {
 
   <div class="two-col">
     <div>
-      <div class="section-title">Revenue by Category</div>
+      <div class="section-title">Operating Revenue by Category</div>
       <table class="ledger">
         <thead><tr><th>Category</th><th class="col-num">Share</th><th class="col-num">Total</th></tr></thead>
         <tbody>${catRows(incomeCats, totalRevenue)}</tbody>
       </table>
     </div>
     <div>
-      <div class="section-title">Expenses &amp; Drawings by Category</div>
+      <div class="section-title">Operating Expenses by Category</div>
       <table class="ledger">
         <thead><tr><th>Category</th><th class="col-num">Share</th><th class="col-num">Total</th></tr></thead>
         <tbody>${catRows(expenseCats, totalExpenses)}</tbody>
       </table>
     </div>
+  </div>
+
+  <div style="margin-top: 14px; padding: 9px 11px; border: 1px solid #d1d5db; border-left: 3px solid #711612; border-radius: 4px; background: #f9fafb; font-size: 7.4pt; color: #374151; line-height: 1.55;">
+    <strong>Non-Operating Cash Flows Excluded from Operating P&amp;L (${reconciliation.excludedCount} record(s)):</strong>
+    Loans Taken: ${escapeHtml(formatIqdSigned(reconciliation.excludedLoanInflows))} &middot;
+    Loan Repayments Received: ${escapeHtml(formatIqdSigned(reconciliation.excludedLoanRepaymentInflows))} &middot;
+    Loans Given / Repayments Paid: ${escapeHtml(formatIqdSigned(reconciliation.excludedLoanOutflows))} &middot;
+    Partner Drawings: ${escapeHtml(formatIqdSigned(reconciliation.excludedPartnerDrawings))} &middot;
+    Internal Transfers: ${escapeHtml(formatIqdSigned(reconciliation.internalTransfersVolume))}.
   </div>
 </body>
 </html>`;

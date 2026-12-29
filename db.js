@@ -590,6 +590,199 @@ function getPartnerAccounting() {
   };
 }
 
+// ==========================================
+// AUTHORITATIVE OPERATING ANALYTICS & DATE FILTERING
+// ==========================================
+const BUSINESS_TIMEZONE = process.env.ERP_TIMEZONE || 'Asia/Baghdad';
+const OPERATING_LOAN_ONLY_CATS = new Set([
+  'company loan (taken)',
+  'company loan (given)',
+  'partner loan repayment',
+  'company loan repayment',
+  'partner loan / advance',
+  'loan given to person / company',
+  'loan received from person / company',
+  'loan repayment received',
+  'loan repayment paid',
+  'company borrows loan',
+  'company gives loan',
+  'company repays loan',
+  'loan repayment'
+]);
+
+function isValidYmd(str) {
+  if (!str || !/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const [y, m, d] = str.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function validateDateRange(fromDate = '', toDate = '') {
+  const from = String(fromDate || '').trim();
+  const to = String(toDate || '').trim();
+  if (from && !isValidYmd(from)) {
+    throw new LedgerError('Invalid From Date format. Expected YYYY-MM-DD.', 400);
+  }
+  if (to && !isValidYmd(to)) {
+    throw new LedgerError('Invalid To Date format. Expected YYYY-MM-DD.', 400);
+  }
+  if (from && to && from > to) {
+    throw new LedgerError('From Date cannot be later than To Date.', 400);
+  }
+  return { from, to };
+}
+
+function getBusinessLocalDate(rawDate, fallbackCreatedAt) {
+  const s = String(rawDate || '').trim();
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)) {
+    const d = new Date(s);
+    if (!isNaN(d.getTime())) {
+      try {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: BUSINESS_TIMEZONE,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit'
+        }).formatToParts(d);
+        const get = (type) => (parts.find(p => p.type === type) || {}).value || '';
+        return `${get('year')}-${get('month')}-${get('day')}`;
+      } catch (_) {
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      }
+    }
+  }
+  const localMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (localMatch) return localMatch[1];
+  if (fallbackCreatedAt) {
+    return getBusinessLocalDate(fallbackCreatedAt, '');
+  }
+  return '';
+}
+
+function classifyOperatingTx(tx, linkedLoanTxIds, linkedRepTxIds) {
+  const cat = String((tx && tx.category) || '').trim().toLowerCase();
+  const isLoan = Boolean(
+    linkedLoanTxIds.has(tx.id) ||
+    linkedRepTxIds.has(tx.id) ||
+    OPERATING_LOAN_ONLY_CATS.has(cat) ||
+    cat.includes('loan') ||
+    cat.includes('advance') ||
+    cat.includes('قەرز')
+  );
+  const isDrawing = Boolean(
+    tx.type === 'withdrawal' ||
+    cat.includes('drawing') ||
+    cat.includes('ڕاکێشان')
+  );
+  return { isLoan, isDrawing };
+}
+
+// Single authoritative operating P&L & category breakdown (matches Dashboard UI rules)
+function getOperatingAnalytics({ fromDate = '', toDate = '' } = {}) {
+  const { from, to } = validateDateRange(fromDate, toDate);
+  const balances = allAccountBalances();
+  const totalLiquidity = Object.values(balances).reduce((s, v) => s + (Number(v) || 0), 0);
+
+  const allTxs = db.prepare('SELECT * FROM transactions ORDER BY date DESC, created_at DESC, id DESC').all();
+  const loans = db.prepare('SELECT tx_id FROM loans WHERE tx_id IS NOT NULL').all();
+  const reps = db.prepare('SELECT tx_id FROM loan_repayments WHERE tx_id IS NOT NULL').all();
+  const linkedLoanTxIds = new Set(loans.map(l => l.tx_id).filter(Boolean));
+  const linkedRepTxIds = new Set(reps.map(r => r.tx_id).filter(Boolean));
+
+  const filteredTxs = (from || to)
+    ? allTxs.filter(tx => {
+        const localDate = getBusinessLocalDate(tx.date, tx.created_at);
+        if (!localDate) return false;
+        if (from && localDate < from) return false;
+        if (to && localDate > to) return false;
+        return true;
+      })
+    : allTxs;
+
+  let totalRevenue = 0;
+  let totalExpenses = 0;
+  let excludedLoanInflows = 0;
+  let excludedLoanRepaymentInflows = 0;
+  let excludedLoanOutflows = 0;
+  let excludedPartnerDrawings = 0;
+  let internalTransfersVolume = 0;
+  let excludedCount = 0;
+  const incomeCats = {};
+  const expenseCats = {};
+
+  for (const tx of filteredTxs) {
+    const amt = rowAmountIQD(tx);
+    const catLabel = tx.category || 'General Operations';
+    const { isLoan, isDrawing } = classifyOperatingTx(tx, linkedLoanTxIds, linkedRepTxIds);
+
+    if (tx.type === 'transfer') {
+      internalTransfersVolume += amt;
+      continue;
+    }
+
+    if (isDrawing || tx.type === 'withdrawal') {
+      excludedCount += 1;
+      if (isLoan) {
+        excludedLoanOutflows += amt;
+      } else {
+        excludedPartnerDrawings += amt;
+      }
+      continue;
+    }
+
+    if (tx.type === 'income') {
+      if (isLoan) {
+        excludedCount += 1;
+        if (linkedRepTxIds.has(tx.id) || String(catLabel).toLowerCase().includes('repayment')) {
+          excludedLoanRepaymentInflows += amt;
+        } else {
+          excludedLoanInflows += amt;
+        }
+      } else {
+        totalRevenue += amt;
+        incomeCats[catLabel] = (incomeCats[catLabel] || 0) + amt;
+      }
+      continue;
+    }
+
+    if (tx.type === 'expense') {
+      if (isLoan) {
+        excludedCount += 1;
+        excludedLoanOutflows += amt;
+      } else {
+        totalExpenses += amt;
+        expenseCats[catLabel] = (expenseCats[catLabel] || 0) + amt;
+      }
+    }
+  }
+
+  return {
+    period: {
+      fromDate: from || null,
+      toDate: to || null,
+      isFiltered: Boolean(from || to),
+      timezone: BUSINESS_TIMEZONE
+    },
+    balances,
+    totalLiquidity,
+    transactionCount: filteredTxs.length,
+    totalRevenue,
+    totalExpenses,
+    netProfit: totalRevenue - totalExpenses,
+    incomeCats,
+    expenseCats,
+    reconciliation: {
+      excludedCount,
+      excludedLoanInflows,
+      excludedLoanRepaymentInflows,
+      excludedLoanOutflows,
+      excludedPartnerDrawings,
+      internalTransfersVolume
+    }
+  };
+}
+
 // DB Operations
 module.exports = {
   LedgerError,
@@ -599,6 +792,10 @@ module.exports = {
   resolvePartnerKey,
   resolveLoanBorrowerPartnerKey,
   getPartnerAccounting,
+  getOperatingAnalytics,
+  validateDateRange,
+  getBusinessLocalDate,
+  isValidYmd,
   atomic,
   accountBalance,
   allAccountBalances,

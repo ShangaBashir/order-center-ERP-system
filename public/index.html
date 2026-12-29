@@ -105,6 +105,23 @@
       font-style: normal;
       font-display: swap;
     }
+    /* Secondary fallback ONLY for Arabic combining diacritics (U+064B-0652) & Persian digits (U+06F0-06F9) missing from NRT-Reg.ttf */
+    @font-face {
+      font-family: 'Noto Sans Arabic Fallback';
+      src: url('/fonts/noto-arabic/noto-sans-arabic-arabic-400-normal.woff2') format('woff2');
+      font-weight: 100 599;
+      font-style: normal;
+      font-display: swap;
+      unicode-range: U+064B-0652, U+06F0-06F9;
+    }
+    @font-face {
+      font-family: 'Noto Sans Arabic Fallback';
+      src: url('/fonts/noto-arabic/noto-sans-arabic-arabic-700-normal.woff2') format('woff2');
+      font-weight: 600 900;
+      font-style: normal;
+      font-display: swap;
+      unicode-range: U+064B-0652, U+06F0-06F9;
+    }
     /* Hide native Edge/Chromium password reveal icon to prevent duplicate eye buttons */
     input[type="password"]::-ms-reveal,
     input[type="password"]::-ms-clear {
@@ -121,15 +138,15 @@
       width: 100%;
     }
     body {
-      font-family: 'NRT Kurdish', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
+      font-family: 'NRT Kurdish', 'Noto Sans Arabic Fallback', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
     }
     input, textarea, select, option, button {
-      font-family: 'NRT Kurdish', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-family: 'NRT Kurdish', 'Noto Sans Arabic Fallback', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     }
     .font-nrt, [dir="rtl"], [lang="ku"], [lang="ckb"], [lang="ar"] {
-      font-family: 'NRT Kurdish', 'NRT', 'Plus Jakarta Sans', sans-serif !important;
+      font-family: 'NRT Kurdish', 'NRT', 'Noto Sans Arabic Fallback', 'Plus Jakarta Sans', sans-serif !important;
       letter-spacing: 0;
     }
     .no-scrollbar::-webkit-scrollbar { display: none; }
@@ -1037,11 +1054,19 @@
         return this.downloadPdfUrl(endpoint, `OrderCenter_Statement_${String(accountId).toUpperCase()}.pdf`);
       },
 
-      async downloadModuleReportPdf(moduleName, { sort = 'desc' } = {}) {
-        const qs = sort ? `?sort=${encodeURIComponent(sort)}` : '';
+      async downloadModuleReportPdf(moduleName, { sort = 'desc', from = '', to = '' } = {}) {
+        const params = new URLSearchParams();
+        if (sort) params.set('sort', sort);
+        if (from) params.set('from', from);
+        if (to) params.set('to', to);
+        const qs = params.toString() ? `?${params.toString()}` : '';
+        const analyticsParams = new URLSearchParams();
+        if (from) analyticsParams.set('from', from);
+        if (to) analyticsParams.set('to', to);
+        const analyticsQs = analyticsParams.toString() ? `?${analyticsParams.toString()}` : '';
         const map = {
           partners: { endpoint: `/api/reports/partners/pdf${qs}`, file: 'OrderCenter_Partners_Loans_Report.pdf' },
-          analytics: { endpoint: '/api/reports/analytics/pdf', file: 'OrderCenter_Financial_Analytics.pdf' },
+          analytics: { endpoint: `/api/reports/analytics/pdf${analyticsQs}`, file: 'OrderCenter_Financial_Analytics.pdf' },
           all_ledger: { endpoint: `/api/accounts/all/statement/pdf${qs}`, file: 'OrderCenter_All_Accounts_Ledger.pdf' }
         };
         const target = map[moduleName] || map.all_ledger;
@@ -1049,10 +1074,24 @@
       }
     };
 
-    // Canonical financial record comparator (actual date/time -> createdAt -> unique id)
+    // Canonical financial record comparator (actual date/time in Asia/Baghdad +03:00 -> createdAt -> unique id)
     function parseFinancialRecordMs(record) {
-      const d = record && record.date ? new Date(record.date).getTime() : NaN;
-      if (!Number.isNaN(d)) return d;
+      const raw = record && record.date ? String(record.date).trim() : '';
+      if (raw) {
+        if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(raw)) {
+          const explicit = new Date(raw).getTime();
+          if (!Number.isNaN(explicit)) return explicit;
+        }
+        const localMatch = raw.match(/^(\d{4}-\d{2}-\d{2})(?:[T\s](\d{2}:\d{2})(?::(\d{2}))?)?/);
+        if (localMatch) {
+          const hhmm = localMatch[2] || '00:00';
+          const ss = localMatch[3] || '00';
+          const baghdadMs = new Date(`${localMatch[1]}T${hhmm}:${ss}+03:00`).getTime();
+          if (!Number.isNaN(baghdadMs)) return baghdadMs;
+        }
+        const fallbackParsed = new Date(raw).getTime();
+        if (!Number.isNaN(fallbackParsed)) return fallbackParsed;
+      }
       const c = record && (record.createdAt || record.created_at) ? new Date(record.createdAt || record.created_at).getTime() : NaN;
       return Number.isNaN(c) ? 0 : c;
     }
@@ -1396,14 +1435,17 @@
         transaction_updated: 'Transaction Updated',
         transaction_reversed: 'Transaction Reversed',
         money_transfer: 'Money Transfer',
-        partner_loan_given: 'Company Gives Loan',
-        partner_loan_taken: 'Company Takes Loan',
-        partner_loan_payback: 'Partner Pay Back',
-        loan_created: 'Loan Created',
-        loan_updated: 'Loan Updated',
+        partner_loan_given: 'New Loan Given',
+        partner_loan_taken: 'New Loan',
+        partner_loan_payback: 'Loan Repayment',
+        loan_partial_repayment: 'Partial Loan Repayment',
+        loan_fully_repaid: 'Loan Fully Repaid',
+        loan_created: 'New Loan',
+        loan_updated: 'Loan Edited',
         loan_repaid: 'Loan Repaid',
         loan_deleted: 'Loan Deleted',
-        loan_repayment_deleted: 'Repayment Reversed',
+        loan_repayment_updated: 'Repayment Edited',
+        loan_repayment_deleted: 'Repayment Deleted',
         opening_balance_changed: 'Opening Balance',
         partner_equity_changed: 'Partner Equity',
         exchange_rate_changed: 'Exchange Rate',
@@ -1872,7 +1914,74 @@
               {modalTab === 'recipients' && (
                 <div className="space-y-4">
                   <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
-                    Manage which existing <strong>Team &amp; Users</strong> accounts receive automatic financial WhatsApp alerts from <span className="font-mono font-bold text-slate-800">{config?.senderPhoneE164 || '+9647511946651'}</span>. Existing ERP roles are strictly enforced — Staff Users cannot receive admin-only system/opening balance alerts.
+                    Manage which existing <strong>Team &amp; Users</strong> accounts receive automatic financial WhatsApp alerts from <span className="font-mono font-bold text-slate-800">{config?.senderPhoneE164 || '+9647511946651'}</span>. Existing ERP roles are strictly enforced — Staff Users cannot receive admin-only system/opening balance alerts. Confidential loan alerts are only ever sent to the configured internal accounting recipient(s) below.
+                  </div>
+
+                  {/* 7 Independent Loan & Repayment Notification Switches (persisted in whatsapp_config.loan_notif_prefs) */}
+                  <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-3" data-testid="wa-loan-notif-switches">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-black text-slate-900 uppercase tracking-wider">Loan &amp; Repayment Notification Switches</h4>
+                        <p className="text-[11px] text-slate-500 mt-0.5">All 7 categories are enabled by default. Changes save immediately and never disconnect your WhatsApp session.</p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {[
+                        { key: 'newLoan', label: 'New Loan Notification' },
+                        { key: 'partialRepayment', label: 'Partial Loan Repayment Notification' },
+                        { key: 'fullRepayment', label: 'Full Loan Repayment Notification' },
+                        { key: 'loanEdit', label: 'Loan Edit Notification' },
+                        { key: 'loanDelete', label: 'Loan Delete Notification' },
+                        { key: 'repaymentEdit', label: 'Repayment Edit Notification' },
+                        { key: 'repaymentDelete', label: 'Repayment Delete Notification' }
+                      ].map(sw => {
+                        const prefs = (config && config.loanNotifPrefs) || {};
+                        const checked = prefs[sw.key] !== false;
+                        return (
+                          <label
+                            key={sw.key}
+                            data-testid={`wa-loan-switch-${sw.key}`}
+                            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold cursor-pointer transition ${
+                              checked
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                : 'bg-slate-50 border-slate-200 text-slate-500'
+                            }`}
+                          >
+                            <span className="truncate">{sw.label}</span>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={async (e) => {
+                                const nextVal = e.target.checked;
+                                const nextPrefs = {
+                                  newLoan: prefs.newLoan !== false,
+                                  partialRepayment: prefs.partialRepayment !== false,
+                                  fullRepayment: prefs.fullRepayment !== false,
+                                  loanEdit: prefs.loanEdit !== false,
+                                  loanDelete: prefs.loanDelete !== false,
+                                  repaymentEdit: prefs.repaymentEdit !== false,
+                                  repaymentDelete: prefs.repaymentDelete !== false,
+                                  [sw.key]: nextVal
+                                };
+                                setConfig(prev => prev ? { ...prev, loanNotifPrefs: nextPrefs } : prev);
+                                try {
+                                  const res = await api.saveWhatsAppConfig({ loanNotifPrefs: nextPrefs });
+                                  if (res && res.config) {
+                                    setConfig(res.config);
+                                    if (onStatusChange) onStatusChange(res.config);
+                                  }
+                                  triggerToast(`${sw.label} ${nextVal ? 'enabled' : 'disabled'}.`);
+                                } catch (err) {
+                                  setConfig(prev => prev ? { ...prev, loanNotifPrefs: prefs } : prev);
+                                  triggerToast(`Error: ${err.message}`, 'error');
+                                }
+                              }}
+                              className="w-4 h-4 accent-[#25D366] shrink-0"
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {recipients.map(r => {
@@ -4685,6 +4794,8 @@
       const toastTimerRef = React.useRef(null);
       const [exportingModulePdf, setExportingModulePdf] = useState('');
       const exportingModulePdfRef = React.useRef(false);
+      const [reportFromDate, setReportFromDate] = useState('');
+      const [reportToDate, setReportToDate] = useState('');
       const [confirmDialog, setConfirmDialog] = useState(null);
       const [features, setFeatures] = useState({ feature_delete_repayment: true, feature_whatsapp_alerts: true, feature_pdf_statements: false });
       const [resetPwModal, setResetPwModal] = useState(null); // { password, error, busy }
@@ -4990,12 +5101,25 @@
         toastTimerRef.current = setTimeout(() => setToastMessage(null), resolvedType === 'error' ? 5000 : 3500);
       };
 
-      const handleExportModulePdf = async (moduleName, sort = 'desc') => {
+      const handleExportModulePdf = async (moduleName, sortOrOpts = 'desc') => {
         if (exportingModulePdfRef.current) return;
+        const opts = typeof sortOrOpts === 'object' && sortOrOpts !== null
+          ? sortOrOpts
+          : { sort: sortOrOpts, from: reportFromDate, to: reportToDate };
+        const from = opts.from !== undefined ? opts.from : reportFromDate;
+        const to = opts.to !== undefined ? opts.to : reportToDate;
+        if (from && to && from > to) {
+          triggerToast('From Date cannot be later than To Date.', 'error');
+          return;
+        }
         exportingModulePdfRef.current = true;
         setExportingModulePdf(moduleName);
         try {
-          const filename = await api.downloadModuleReportPdf(moduleName, { sort });
+          const filename = await api.downloadModuleReportPdf(moduleName, {
+            sort: opts.sort || 'desc',
+            from,
+            to
+          });
           triggerToast(`PDF report downloaded: ${filename}`, 'success');
         } catch (err) {
           triggerToast(`PDF Export Error: ${err.message}`, 'error');
@@ -5363,12 +5487,24 @@
         return pages;
       };
 
-      // Category breakdown
+      // Category breakdown (strictly matches operating metrics & authoritative Analytics PDF rules)
       const categoryBreakdown = useMemo(() => {
         const incomeCats = {};
         const expenseCats = {};
+        const linkedLoanTxIds = new Set(loans.map(l => l.txId).filter(Boolean));
+        const linkedRepaymentTxIds = new Set(loanRepayments.map(r => r.txId).filter(Boolean));
         transactions.forEach((tx) => {
           const amt = toIQD(tx);
+          const cat = (tx.category || '').trim().toLowerCase();
+          const isLoan =
+            linkedLoanTxIds.has(tx.id) ||
+            linkedRepaymentTxIds.has(tx.id) ||
+            LOAN_ONLY_CATEGORIES.includes(cat) ||
+            cat.includes('loan') ||
+            cat.includes('advance') ||
+            cat.includes('قەرز');
+          const isDrawing = tx.type === 'withdrawal' || cat.includes('drawing') || cat.includes('ڕاکێشان');
+          if (isLoan || isDrawing) return;
           if (tx.type === 'income') {
             incomeCats[tx.category] = (incomeCats[tx.category] || 0) + amt;
           } else if (tx.type === 'expense') {
@@ -5376,7 +5512,7 @@
           }
         });
         return { incomeCats, expenseCats };
-      }, [transactions]);
+      }, [transactions, loans, loanRepayments]);
 
       // Action Handlers
       const handleSaveTransaction = async (e) => {
@@ -9321,16 +9457,38 @@
                         >
                           <Icon name="printer" className="w-4 h-4" />
                         </button>
-                        <button
-                          type="button"
-                          disabled={exportingModulePdf === 'all_ledger'}
-                          onClick={() => handleExportModulePdf('all_ledger', txSortOrder)}
-                          className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 text-xs font-bold text-white bg-[#711612] hover:bg-[#5A0E0B] rounded-xl transition shadow-sm disabled:opacity-60"
-                          title="Export All Accounts Consolidated PDF"
-                        >
-                          <Icon name="file-text" className="w-4 h-4" />
-                          <span>{exportingModulePdf === 'all_ledger' ? 'Generating...' : 'Export PDF'}</span>
-                        </button>
+                        {features.feature_pdf_statements && (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <input
+                              type="date"
+                              value={reportFromDate}
+                              onChange={(e) => setReportFromDate(e.target.value)}
+                              aria-label="Report From Date"
+                              title="PDF Report From Date"
+                              data-testid="ledger-pdf-from-date"
+                              className="px-2 py-2 text-[11px] bg-slate-50 border border-slate-200 rounded-xl text-slate-700"
+                            />
+                            <input
+                              type="date"
+                              value={reportToDate}
+                              onChange={(e) => setReportToDate(e.target.value)}
+                              aria-label="Report To Date"
+                              title="PDF Report To Date"
+                              data-testid="ledger-pdf-to-date"
+                              className="px-2 py-2 text-[11px] bg-slate-50 border border-slate-200 rounded-xl text-slate-700"
+                            />
+                            <button
+                              type="button"
+                              disabled={exportingModulePdf === 'all_ledger'}
+                              onClick={() => handleExportModulePdf('all_ledger', { sort: txSortOrder, from: reportFromDate, to: reportToDate })}
+                              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 text-xs font-bold text-white bg-[#711612] hover:bg-[#5A0E0B] rounded-xl transition shadow-sm disabled:opacity-60"
+                              title="Export All Accounts Consolidated PDF"
+                            >
+                              <Icon name="file-text" className="w-4 h-4" />
+                              <span>{exportingModulePdf === 'all_ledger' ? 'Generating...' : 'Export PDF'}</span>
+                            </button>
+                          </div>
+                        )}
                         <button
                           onClick={exportCSV}
                           className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 text-xs font-bold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl transition shadow-sm"
@@ -9809,15 +9967,37 @@
                     </p>
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      disabled={exportingModulePdf === 'partners'}
-                      onClick={() => handleExportModulePdf('partners', loanSortOrder)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-white/15 hover:bg-white/25 text-white border border-white/25 font-black text-xs rounded-xl transition disabled:opacity-60"
-                    >
-                      <Icon name="file-text" className="w-3.5 h-3.5" />
-                      <span>{exportingModulePdf === 'partners' ? 'Generating PDF...' : 'Export PDF'}</span>
-                    </button>
+                    {features.feature_pdf_statements && (
+                      <>
+                        <input
+                          type="date"
+                          value={reportFromDate}
+                          onChange={(e) => setReportFromDate(e.target.value)}
+                          aria-label="Partners PDF From Date"
+                          title="PDF Report From Date"
+                          data-testid="partners-pdf-from-date"
+                          className="px-2 py-2 text-[11px] bg-white/15 text-white border border-white/25 rounded-xl [color-scheme:dark]"
+                        />
+                        <input
+                          type="date"
+                          value={reportToDate}
+                          onChange={(e) => setReportToDate(e.target.value)}
+                          aria-label="Partners PDF To Date"
+                          title="PDF Report To Date"
+                          data-testid="partners-pdf-to-date"
+                          className="px-2 py-2 text-[11px] bg-white/15 text-white border border-white/25 rounded-xl [color-scheme:dark]"
+                        />
+                        <button
+                          type="button"
+                          disabled={exportingModulePdf === 'partners'}
+                          onClick={() => handleExportModulePdf('partners', { sort: loanSortOrder, from: reportFromDate, to: reportToDate })}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-white/15 hover:bg-white/25 text-white border border-white/25 font-black text-xs rounded-xl transition disabled:opacity-60"
+                        >
+                          <Icon name="file-text" className="w-3.5 h-3.5" />
+                          <span>{exportingModulePdf === 'partners' ? 'Generating PDF...' : 'Export PDF'}</span>
+                        </button>
+                      </>
+                    )}
                     {isAdmin && (
                       <button
                         onClick={() => setIsSettlementModalOpen(true)}
@@ -10216,20 +10396,46 @@
                       <h3 className="text-base font-bold text-slate-800">{t.liquidityDistTitle}</h3>
                       <p className="text-xs text-slate-500">{t.liquidityDistSub}</p>
                     </div>
-                    <div className="flex items-center gap-4 flex-wrap">
+                    <div className="flex items-center gap-3 flex-wrap">
                       <div className={isRtl ? 'text-left' : 'text-right'}>
                         <span className="text-xs text-slate-400 font-semibold">{t.totalLiquidity}</span>
                         <p className="text-base font-black text-slate-900">{formatIQD(totalConsolidatedLiquidity)}</p>
                       </div>
-                      <button
-                        type="button"
-                        disabled={exportingModulePdf === 'analytics'}
-                        onClick={() => handleExportModulePdf('analytics')}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#711612] hover:bg-[#5A0E0B] rounded-xl transition shadow-sm disabled:opacity-60"
-                      >
-                        <Icon name="file-text" className="w-3.5 h-3.5" />
-                        <span>{exportingModulePdf === 'analytics' ? 'Generating PDF...' : 'Export PDF'}</span>
-                      </button>
+                      <div className={isRtl ? 'text-left' : 'text-right'}>
+                        <span className="text-xs text-slate-400 font-semibold">{t.netProfit}</span>
+                        <p className={`text-base font-black ${metrics.netProfit < 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{formatIQD(metrics.netProfit)}</p>
+                      </div>
+                      {features.feature_pdf_statements && (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <input
+                            type="date"
+                            value={reportFromDate}
+                            onChange={(e) => setReportFromDate(e.target.value)}
+                            aria-label="Analytics PDF From Date"
+                            title="PDF Report From Date"
+                            data-testid="analytics-pdf-from-date"
+                            className="px-2 py-1.5 text-[11px] bg-slate-50 border border-slate-200 rounded-xl text-slate-700"
+                          />
+                          <input
+                            type="date"
+                            value={reportToDate}
+                            onChange={(e) => setReportToDate(e.target.value)}
+                            aria-label="Analytics PDF To Date"
+                            title="PDF Report To Date"
+                            data-testid="analytics-pdf-to-date"
+                            className="px-2 py-1.5 text-[11px] bg-slate-50 border border-slate-200 rounded-xl text-slate-700"
+                          />
+                          <button
+                            type="button"
+                            disabled={exportingModulePdf === 'analytics'}
+                            onClick={() => handleExportModulePdf('analytics', { from: reportFromDate, to: reportToDate })}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#711612] hover:bg-[#5A0E0B] rounded-xl transition shadow-sm disabled:opacity-60"
+                          >
+                            <Icon name="file-text" className="w-3.5 h-3.5" />
+                            <span>{exportingModulePdf === 'analytics' ? 'Generating PDF...' : 'Export PDF'}</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
 

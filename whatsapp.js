@@ -860,7 +860,218 @@ function createWhatsAppService(erpDb, options = {}) {
     CREATE INDEX IF NOT EXISTS idx_wa_notif_event ON whatsapp_notifications(event_id);
   `);
 
-  // Safe idempotent column migrations (preserves all existing config, recipients, and notification history)
+  // Default independent switches for automated loan & repayment WhatsApp notifications (all ON by default)
+const DEFAULT_LOAN_NOTIF_PREFS = Object.freeze({
+  newLoan: true,
+  partialRepayment: true,
+  fullRepayment: true,
+  loanEdit: true,
+  loanDelete: true,
+  repaymentEdit: true,
+  repaymentDelete: true
+});
+
+function normalizeLoanNotifPrefs(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try { obj = JSON.parse(raw); } catch (_) { obj = {}; }
+  }
+  if (!obj || typeof obj !== 'object') obj = {};
+  const out = {};
+  for (const key of Object.keys(DEFAULT_LOAN_NOTIF_PREFS)) {
+    out[key] = obj[key] === undefined ? DEFAULT_LOAN_NOTIF_PREFS[key] : Boolean(obj[key]);
+  }
+  return out;
+}
+
+function formatLoanMoney(amount, currency = 'IQD', exchangeRate = null) {
+  const curr = currency === 'USD' ? 'USD' : 'IQD';
+  const num = Number(amount) || 0;
+  if (curr === 'USD') {
+    const absFormatted = Math.abs(num).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const signed = num < 0 ? `-$${absFormatted}` : `$${absFormatted}`;
+    return exchangeRate && Number(exchangeRate) > 0
+      ? `${signed} USD (1 USD = ${formatNumber(exchangeRate, 'IQD')} IQD)`
+      : `${signed} USD`;
+  }
+  return `${formatNumber(num, 'IQD')} IQD`;
+}
+
+function formatLoanMoneyShort(amount, currency = 'IQD') {
+  const curr = currency === 'USD' ? 'USD' : 'IQD';
+  const num = Number(amount) || 0;
+  if (curr === 'USD') {
+    const absFormatted = Math.abs(num).toLocaleString('en-US', {
+      minimumFractionDigits: Math.abs(num - Math.round(num)) > 0.004 ? 2 : 0,
+      maximumFractionDigits: 2
+    });
+    return num < 0 ? `-$${absFormatted}` : `$${absFormatted}`;
+  }
+  return `${formatNumber(num, 'IQD')} IQD`;
+}
+
+function computeLoanRepaymentProgress(loan, committedRepayments = []) {
+  const curr = loan.currency === 'USD' ? 'USD' : 'IQD';
+  const roundAmt = (v) => curr === 'USD' ? Math.round((Number(v) || 0) * 100) / 100 : Math.round(Number(v) || 0);
+  const original = Math.max(0, roundAmt(loan.amount));
+  const remaining = Math.max(0, roundAmt(loan.remainingAmount));
+  const sumReps = Array.isArray(committedRepayments)
+    ? committedRepayments.reduce((s, r) => s + (Number(r.amount) > 0 ? Number(r.amount) : 0), 0)
+    : 0;
+  const totalRepaid = committedRepayments && committedRepayments.length > 0
+    ? roundAmt(Math.min(original, sumReps))
+    : roundAmt(Math.max(0, original - remaining));
+  const rawPct = original > 0 ? (totalRepaid / original) * 100 : (remaining <= 0.005 ? 100 : 0);
+  const progressPct = Math.max(0, Math.min(100, Math.round(rawPct * 10) / 10));
+  const isFullyRepaid = loan.status === 'paid' || remaining <= 0.005;
+  return { original, remaining, totalRepaid, progressPct, isFullyRepaid, currency: curr };
+}
+
+function diffRecordFields(oldRec = {}, newRec = {}, fieldDefs = []) {
+  const changes = [];
+  for (const def of fieldDefs) {
+    const oldVal = oldRec ? oldRec[def.key] : undefined;
+    const newVal = newRec ? newRec[def.key] : undefined;
+    const oldNorm = def.norm ? def.norm(oldVal) : String(oldVal ?? '').trim();
+    const newNorm = def.norm ? def.norm(newVal) : String(newVal ?? '').trim();
+    if (oldNorm !== newNorm) {
+      changes.push({
+        label: def.label,
+        prev: def.fmt ? def.fmt(oldVal, oldRec) : (oldNorm || '—'),
+        next: def.fmt ? def.fmt(newVal, newRec) : (newNorm || '—')
+      });
+    }
+  }
+  return changes;
+}
+
+function buildNewLoanAlertMessage({ loan, partnerName, performedBy, date, time }) {
+  const curr = loan.currency === 'USD' ? 'USD' : 'IQD';
+  const isBorrowed = loan.direction !== 'given';
+  const header = isBorrowed ? '💰 *Order Center — New Loan*' : '📤 *Order Center — New Loan Given*';
+  const amtLabel = isBorrowed ? 'Borrowed Amount' : 'Loan Amount';
+  const partyLabel = isBorrowed ? 'Lender' : 'Borrower / Partner';
+  const lines = [
+    header,
+    '',
+    `Loan ID: ${loan.id}`,
+    `${partyLabel}: ${partnerName}`,
+    `${amtLabel}: ${formatLoanMoneyShort(loan.amount, curr)}`,
+    `Currency: ${curr}`
+  ];
+  if (curr === 'USD' && Number(loan.exchangeRate) > 0) {
+    lines.push(`Exchange Rate: 1 USD = ${formatNumber(loan.exchangeRate, 'IQD')} IQD`);
+  }
+  lines.push(`Outstanding Balance: ${formatLoanMoneyShort(loan.remainingAmount, curr)}`);
+  lines.push(`Date: ${date} ${time}`);
+  lines.push(`Recorded by: ${performedBy || 'Admin'}`);
+  if (loan.notes && String(loan.notes).trim()) {
+    lines.push(`Notes: ${String(loan.notes).trim()}`);
+  }
+  return lines.join('\n');
+}
+
+function buildPartialRepaymentAlertMessage({ loan, repayment, partnerName, previousOutstanding, progress, performedBy, date, time }) {
+  const curr = loan.currency === 'USD' ? 'USD' : 'IQD';
+  const isBorrowed = loan.direction !== 'given';
+  const partyLabel = isBorrowed ? 'Lender' : 'Borrower / Partner';
+  const lines = [
+    '💵 *Order Center — Partial Loan Repayment*',
+    '',
+    `Loan ID: ${loan.id}`,
+    `Repayment ID: ${repayment.id}`,
+    `${partyLabel}: ${partnerName}`,
+    '',
+    `Original Loan: ${formatLoanMoneyShort(progress.original, curr)}`,
+    `Previous Outstanding: ${formatLoanMoneyShort(previousOutstanding, curr)}`,
+    `Current Repayment: ${formatLoanMoneyShort(repayment.amount, curr)}`,
+    `Total Repaid: ${formatLoanMoneyShort(progress.totalRepaid, curr)}`,
+    `Remaining Balance: ${formatLoanMoneyShort(progress.remaining, curr)}`,
+    `Repayment Progress: ${progress.progressPct}%`,
+    `Currency: ${curr}`
+  ];
+  if (curr === 'USD' && Number(repayment.exchangeRate || loan.exchangeRate) > 0) {
+    lines.push(`Exchange Rate: 1 USD = ${formatNumber(repayment.exchangeRate || loan.exchangeRate, 'IQD')} IQD`);
+  }
+  lines.push('');
+  lines.push(`Date: ${date} ${time}`);
+  lines.push(`Recorded by: ${performedBy || 'Admin'}`);
+  const note = (repayment.notes && String(repayment.notes).trim()) || '';
+  if (note) {
+    lines.push(`Notes: ${note}`);
+  }
+  return lines.join('\n');
+}
+
+function buildFullRepaymentAlertMessage({ loan, repayment, partnerName, progress, performedBy, date, time }) {
+  const curr = loan.currency === 'USD' ? 'USD' : 'IQD';
+  const isBorrowed = loan.direction !== 'given';
+  const partyLabel = isBorrowed ? 'Lender' : 'Borrower / Partner';
+  const lines = [
+    '✅ *Order Center — Loan Fully Repaid*',
+    '',
+    `Loan ID: ${loan.id}`,
+    `Repayment ID: ${repayment.id}`,
+    `${partyLabel}: ${partnerName}`,
+    '',
+    `Original Loan: ${formatLoanMoneyShort(progress.original, curr)}`,
+    `Final Repayment: ${formatLoanMoneyShort(repayment.amount, curr)}`,
+    `Total Repaid: ${formatLoanMoneyShort(progress.totalRepaid, curr)}`,
+    `Remaining Balance: ${formatLoanMoneyShort(0, curr)}`,
+    `Repayment Progress: 100%`,
+    `Currency: ${curr}`
+  ];
+  if (curr === 'USD' && Number(repayment.exchangeRate || loan.exchangeRate) > 0) {
+    lines.push(`Exchange Rate: 1 USD = ${formatNumber(repayment.exchangeRate || loan.exchangeRate, 'IQD')} IQD`);
+  }
+  lines.push('');
+  lines.push('Status: Fully Repaid');
+  lines.push('');
+  lines.push(`Settlement Date: ${date} ${time}`);
+  lines.push(`Recorded by: ${performedBy || 'Admin'}`);
+  const note = (repayment.notes && String(repayment.notes).trim()) || '';
+  if (note) {
+    lines.push(`Notes: ${note}`);
+  }
+  return lines.join('\n');
+}
+
+function buildLoanModifiedAlertMessage({ refId, title, partnerName, changes, updatedOutstanding, currency, performedBy, date, time }) {
+  const lines = [
+    `✏️ *Order Center — ${title}*`,
+    '',
+    `Reference ID: ${refId}`,
+    `Lender / Partner: ${partnerName}`,
+    '',
+    '*Changed Fields:*'
+  ];
+  for (const c of changes) {
+    lines.push(`• ${c.label}: ${c.prev} → ${c.next}`);
+  }
+  lines.push('');
+  lines.push(`Updated Outstanding Balance: ${formatLoanMoneyShort(updatedOutstanding, currency)}`);
+  lines.push(`Modified by: ${performedBy || 'Admin'}`);
+  lines.push(`Date: ${date} ${time}`);
+  return lines.join('\n');
+}
+
+function buildLoanDeletedAlertMessage({ refId, txTypeLabel, deletedAmount, currency, exchangeRate, partnerName, resultingOutstanding, performedBy, date, time }) {
+  const curr = currency === 'USD' ? 'USD' : 'IQD';
+  const lines = [
+    `🗑️ *Order Center — ${txTypeLabel} Deleted*`,
+    '',
+    `Deleted Reference ID: ${refId}`,
+    `Transaction Type: ${txTypeLabel}`,
+    `Deleted Amount: ${formatLoanMoney(deletedAmount, curr, curr === 'USD' ? exchangeRate : null)}`,
+    `Lender / Partner: ${partnerName}`,
+    `Resulting Outstanding Balance: ${formatLoanMoneyShort(resultingOutstanding, curr)}`,
+    `Deleted by: ${performedBy || 'Admin'}`,
+    `Date: ${date} ${time}`
+  ];
+  return lines.join('\n');
+}
+
+// Safe idempotent column migrations (preserves all existing config, recipients, and notification history)
   try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN manual_disconnect INTEGER NOT NULL DEFAULT 0"); } catch (_) {}
   try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN connection_status TEXT NOT NULL DEFAULT 'disconnected'"); } catch (_) {}
   try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN last_connected_at TEXT DEFAULT ''"); } catch (_) {}
@@ -870,6 +1081,7 @@ function createWhatsAppService(erpDb, options = {}) {
   try { sqlite.exec("ALTER TABLE whatsapp_notifications ADD COLUMN next_retry_at TEXT DEFAULT ''"); } catch (_) {}
   try { sqlite.exec("ALTER TABLE whatsapp_notifications ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 5"); } catch (_) {}
   try { sqlite.exec("ALTER TABLE whatsapp_notifications ADD COLUMN updated_at TEXT DEFAULT ''"); } catch (_) {}
+  try { sqlite.exec("ALTER TABLE whatsapp_config ADD COLUMN loan_notif_prefs TEXT DEFAULT ''"); } catch (_) {}
 
   // Seed default single config row (disconnected until verified with provider)
   const existingCfg = sqlite.prepare('SELECT id, provider, phone_number_id, access_token_enc FROM whatsapp_config WHERE id = 1').get();
@@ -1712,6 +1924,7 @@ function createWhatsAppService(erpDb, options = {}) {
       lastDisconnectedAt: raw.last_disconnected_at || '',
       lastHealthCheckAt: raw.last_health_check_at || '',
       lastError: (provider === 'whatsapp_qr' && qrState.error) ? qrState.error : (raw.last_error || ''),
+      loanNotifPrefs: normalizeLoanNotifPrefs(raw.loan_notif_prefs),
       updatedAt: raw.updated_at || '',
       stats: {
         total: Number(counts.total || 0),
@@ -1745,6 +1958,9 @@ function createWhatsAppService(erpDb, options = {}) {
     const deliveryMode = payload.deliveryMode === 'template' ? 'template' : (payload.deliveryMode === 'text' ? 'text' : (current.delivery_mode || 'text'));
     const templateName = payload.templateName !== undefined ? String(payload.templateName).trim() : (current.template_name || '');
     const templateLang = payload.templateLang !== undefined ? (String(payload.templateLang).trim() || 'en') : (current.template_lang || 'en');
+    const loanNotifPrefs = payload.loanNotifPrefs !== undefined
+      ? normalizeLoanNotifPrefs({ ...normalizeLoanNotifPrefs(current.loan_notif_prefs), ...payload.loanNotifPrefs })
+      : normalizeLoanNotifPrefs(current.loan_notif_prefs);
 
     let accessTokenEnc = current.access_token_enc || '';
     let credentialsChanged = false;
@@ -1774,7 +1990,7 @@ function createWhatsAppService(erpDb, options = {}) {
       SET provider = ?, sender_phone = ?, sender_phone_e164 = ?, phone_number_id = ?, waba_id = ?,
           access_token_enc = ?, api_version = ?, delivery_mode = ?, template_name = ?,
           template_lang = ?, connected = ?, verified_name = ?, verified_display_phone = ?,
-          last_verified_at = ?, last_error = ?, updated_at = ?
+          last_verified_at = ?, last_error = ?, loan_notif_prefs = ?, updated_at = ?
       WHERE id = 1
     `).run(
       provider,
@@ -1792,6 +2008,7 @@ function createWhatsAppService(erpDb, options = {}) {
       verifiedDisplayPhone,
       lastVerifiedAt,
       lastError,
+      JSON.stringify(loanNotifPrefs),
       new Date().toISOString()
     );
 
@@ -2813,12 +3030,13 @@ function createWhatsAppService(erpDb, options = {}) {
     });
   }
 
-  // Loan Events: Company Gives Loan (Message A), Company Takes Loan (Message B), Partner Pay Back (Message C)
+  // Loan & Repayment Lifecycle Notifications (respects 7 independent admin switches in whatsapp_config.loan_notif_prefs)
   function notifyLoanEvent({
     action,
     loan,
     repayment,
     oldLoan,
+    oldRepayment,
     beforeBalances,
     afterBalances,
     partnerSummary,
@@ -2826,215 +3044,235 @@ function createWhatsAppService(erpDb, options = {}) {
     requestKey
   }) {
     if (!loan) return Promise.resolve([]);
-    const curr = loan.currency || 'IQD';
+    const prefs = normalizeLoanNotifPrefs(getRawConfig().loan_notif_prefs);
+    const curr = loan.currency === 'USD' ? 'USD' : 'IQD';
     const partnerName = (loan.personName && String(loan.personName).trim())
       ? String(loan.personName).trim()
       : (loan.partner || 'Unknown');
-    const accountId = (repayment && repayment.accountId) || loan.accountId;
-    const accName = accountDisplayName(accountId);
-    const prevBalNum = beforeBalances && accountId ? Number(beforeBalances[accountId] || 0) : 0;
-    const newBalNum = afterBalances && accountId ? Number(afterBalances[accountId] || 0) : 0;
 
-    // Resolve committed partner accounting summary from DB (never stale frontend state)
-    const committedSummary = partnerSummary || (typeof erpDb.getPartnerAccounting === 'function' ? erpDb.getPartnerAccounting() : null);
-    const borrowerPartnerKey = typeof erpDb.resolveLoanBorrowerPartnerKey === 'function'
-      ? erpDb.resolveLoanBorrowerPartnerKey(loan)
-      : null;
-    const associatedPartnerKey = borrowerPartnerKey || (typeof erpDb.resolvePartnerKey === 'function' ? erpDb.resolvePartnerKey(loan.partner) : null);
+    const getCommittedReps = (loanId) => {
+      try {
+        return sqlite.prepare('SELECT amount, currency, exchange_rate FROM loan_repayments WHERE loan_id = ?').all(loanId);
+      } catch (_) {
+        return [];
+      }
+    };
 
     // ------------------------------------------------------------------
-    // MESSAGE A — COMPANY GIVES LOAN (direction === 'given', created)
+    // 1. NEW LOAN (borrowed & given)
     // ------------------------------------------------------------------
-    if (action === 'created' && loan.direction === 'given') {
+    if (action === 'created') {
+      if (!prefs.newLoan) return Promise.resolve([]);
       const { date, time } = extractDateAndTime(loan.date || loan.createdAt);
-      const activeLoanBal = (borrowerPartnerKey && committedSummary && committedSummary[borrowerPartnerKey])
-        ? committedSummary[borrowerPartnerKey].activeLoan
-        : loan.remainingAmount;
-      const activeLoanCurr = (borrowerPartnerKey && committedSummary && committedSummary[borrowerPartnerKey])
-        ? 'IQD'
-        : curr;
-
-      const messageBody = buildLoanGivenMessage({
-        amount: loan.amount,
-        currency: curr,
-        partnerName,
-        companyAccount: accName,
-        previousBalance: prevBalNum,
-        newBalance: newBalNum,
-        accountCurrency: 'IQD',
-        activeLoanBalance: activeLoanBal,
-        activeLoanCurrency: activeLoanCurr,
-        memo: loan.notes,
-        date,
-        time,
-        performedBy
-      });
-
+      const messageBody = buildNewLoanAlertMessage({ loan, partnerName, performedBy, date, time });
+      const isBorrowed = loan.direction !== 'given';
       return dispatchEvent({
-        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_given:${loan.id}`,
-        eventType: 'partner_loan_given',
+        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_created:${loan.id}`,
+        eventType: isBorrowed ? 'partner_loan_taken' : 'partner_loan_given',
         category: 'loans',
         matchCategories: ['loans'],
-        messageType: 'LOAN_GIVEN_MESSAGE_A',
-        transactionRef: loan.txId || loan.id,
+        messageType: isBorrowed ? 'LOAN_NEW_BORROWED' : 'LOAN_NEW_GIVEN',
+        transactionRef: loan.id,
         messageBody,
-        payloadMeta: { loanId: loan.id, txId: loan.txId || '', partnerName, direction: 'given' },
+        payloadMeta: { loanId: loan.id, txId: loan.txId || '', partnerName, direction: loan.direction, currency: curr },
         performedBy
       });
     }
 
     // ------------------------------------------------------------------
-    // MESSAGE B — COMPANY TAKES LOAN (direction === 'borrowed', created)
-    // ------------------------------------------------------------------
-    if (action === 'created' && loan.direction === 'borrowed') {
-      const { date, time } = extractDateAndTime(loan.date || loan.createdAt);
-      const partnerStats = (associatedPartnerKey && committedSummary && committedSummary[associatedPartnerKey])
-        ? committedSummary[associatedPartnerKey]
-        : { incomeBrought: 0, netDue: 0 };
-
-      const messageBody = buildLoanTakenMessage({
-        amount: loan.amount,
-        currency: curr,
-        partnerName,
-        companyAccount: accName,
-        previousBalance: prevBalNum,
-        newBalance: newBalNum,
-        accountCurrency: 'IQD',
-        historicalIncomeBrought: partnerStats.incomeBrought,
-        partnerNetDue: partnerStats.netDue,
-        reportingCurrency: 'IQD',
-        memo: loan.notes,
-        date,
-        time,
-        performedBy
-      });
-
-      return dispatchEvent({
-        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_taken:${loan.id}`,
-        eventType: 'partner_loan_taken',
-        category: 'loans',
-        matchCategories: ['loans'],
-        messageType: 'LOAN_TAKEN_MESSAGE_B',
-        transactionRef: loan.txId || loan.id,
-        messageBody,
-        payloadMeta: { loanId: loan.id, txId: loan.txId || '', partnerName, direction: 'borrowed' },
-        performedBy
-      });
-    }
-
-    // ------------------------------------------------------------------
-    // REPAYMENT DIRECTION DISTINCTION (Section 6)
-    //   A. Partner repays company (direction === 'given')    -> MESSAGE C
-    //   B. Company repays partner (direction === 'borrowed') -> DO NOT send Message C (no 4th message)
+    // 2. LOAN REPAYMENT — DISTINCT PARTIAL vs FULL (never sends both!)
     // ------------------------------------------------------------------
     if (action === 'repaid' && repayment) {
-      if (loan.direction !== 'given') {
-        return Promise.resolve([]);
-      }
-      const { date, time } = extractDateAndTime(repayment.date || repayment.createdAt);
-      const previousDebt = oldLoan && oldLoan.remainingAmount !== undefined
+      const committedReps = getCommittedReps(loan.id);
+      const progress = computeLoanRepaymentProgress(loan, committedReps);
+      const previousOutstanding = oldLoan && oldLoan.remainingAmount !== undefined
         ? Number(oldLoan.remainingAmount)
-        : Number(loan.remainingAmount || 0) + Number(repayment.amount || 0);
-      const remainingDebt = Number(loan.remainingAmount || 0);
+        : Math.max(progress.remaining, progress.remaining + Number(repayment.amount || 0));
+      const { date, time } = extractDateAndTime(repayment.date || repayment.createdAt);
 
-      const messageBody = buildLoanPaybackMessage({
-        amount: repayment.amount,
-        currency: curr,
-        partnerName,
-        companyAccount: accName,
-        previousDebt,
-        remainingDebt,
-        previousBalance: prevBalNum,
-        newBalance: newBalNum,
-        accountCurrency: 'IQD',
-        memo: repayment.notes !== undefined && repayment.notes !== null && String(repayment.notes).trim() !== ''
-          ? repayment.notes
-          : '',
-        date,
-        time,
-        performedBy
-      });
+      if (progress.isFullyRepaid) {
+        if (!prefs.fullRepayment) return Promise.resolve([]);
+        const messageBody = buildFullRepaymentAlertMessage({ loan, repayment, partnerName, progress, performedBy, date, time });
+        return dispatchEvent({
+          idempotencyKey: requestKey ? `req:${requestKey}` : `loan_full_repay:${repayment.id}`,
+          eventType: 'loan_fully_repaid',
+          category: 'loans',
+          matchCategories: ['loans'],
+          messageType: 'LOAN_FULL_REPAYMENT',
+          transactionRef: `${loan.id} / ${repayment.id}`,
+          messageBody,
+          payloadMeta: { loanId: loan.id, repaymentId: repayment.id, txId: repayment.txId || '', partnerName, direction: loan.direction, status: 'paid' },
+          performedBy
+        });
+      }
 
+      if (!prefs.partialRepayment) return Promise.resolve([]);
+      const messageBody = buildPartialRepaymentAlertMessage({ loan, repayment, partnerName, previousOutstanding, progress, performedBy, date, time });
       return dispatchEvent({
-        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_payback:${repayment.id}`,
-        eventType: 'partner_loan_payback',
+        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_partial_repay:${repayment.id}`,
+        eventType: 'loan_partial_repayment',
         category: 'loans',
         matchCategories: ['loans'],
-        messageType: 'LOAN_PAYBACK_MESSAGE_C',
-        transactionRef: repayment.txId || repayment.id,
+        messageType: 'LOAN_PARTIAL_REPAYMENT',
+        transactionRef: `${loan.id} / ${repayment.id}`,
         messageBody,
-        payloadMeta: { loanId: loan.id, repaymentId: repayment.id, txId: repayment.txId || '', partnerName, direction: 'given' },
+        payloadMeta: { loanId: loan.id, repaymentId: repayment.id, txId: repayment.txId || '', partnerName, direction: loan.direction, progressPct: progress.progressPct },
         performedBy
       });
     }
 
-    // Other loan lifecycle events (updated, deleted, repayment_deleted)
-    const partyName = loan.personName
-      ? `${loan.personName}${loan.partner ? ` (${loan.partner})` : ''}`
-      : (loan.partner || 'Unknown');
-    const prevBal = beforeBalances && accountId ? `${formatNumber(prevBalNum)} IQD` : undefined;
-    const newBal = afterBalances && accountId ? `${formatNumber(newBalNum)} IQD` : undefined;
-
-    let eventType = 'loan_updated';
-    let loanAction = `Loan Updated (${loan.direction === 'given' ? 'Given' : 'Borrowed'})`;
-    let amount = loan.amount;
-    let remainingLoan = loan.remainingAmount;
-    let noteText = loan.notes;
-    let refId = loan.id;
-    let idemp = `loan_${action}:${loan.id}`;
-    let matchCategories = ['loans'];
-    let eventDate = new Date().toISOString();
-
+    // ------------------------------------------------------------------
+    // 3. LOAN EDITED (skip if no actual field changed)
+    // ------------------------------------------------------------------
     if (action === 'updated') {
-      if (oldLoan && Number(oldLoan.amount) !== Number(loan.amount)) {
-        loanAction += ` — ${formatNumber(oldLoan.amount, oldLoan.currency)} ${oldLoan.currency || 'IQD'} → ${formatNumber(loan.amount, curr)} ${curr}`;
-      }
-      idemp = `loan_update:${loan.id}:${loan.amount}:${loan.remainingAmount}:${Math.floor(Date.now() / 5000)}`;
-    } else if (action === 'deleted') {
-      eventType = 'loan_deleted';
-      loanAction = `Loan Deleted / Reversed (${loan.direction === 'given' ? 'Given' : 'Borrowed'})`;
-      remainingLoan = 0;
-      matchCategories = ['loans', 'reversals'];
-      idemp = `loan_delete:${loan.id}`;
-    } else if (action === 'repayment_deleted' && repayment) {
-      eventType = 'loan_repayment_deleted';
-      loanAction = 'Loan Repayment Reversed / Deleted';
-      amount = repayment.amount;
-      remainingLoan = loan.remainingAmount;
-      noteText = repayment.notes || loan.notes;
-      refId = `${loan.id} / ${repayment.id}`;
-      matchCategories = ['loans', 'reversals'];
-      idemp = `loan_repay_delete:${repayment.id}`;
+      if (!prefs.loanEdit) return Promise.resolve([]);
+      const changes = oldLoan ? diffRecordFields(oldLoan, loan, [
+        { key: 'direction', label: 'Direction', fmt: v => v === 'given' ? 'Given Loan' : 'Borrowed Loan' },
+        { key: 'personName', label: 'Lender / Borrower' },
+        { key: 'partner', label: 'Partner' },
+        { key: 'amount', label: 'Amount', norm: v => Number(v || 0).toFixed(2), fmt: (v, r) => formatLoanMoneyShort(v, (r && r.currency) || curr) },
+        { key: 'currency', label: 'Currency' },
+        { key: 'exchangeRate', label: 'Exchange Rate', norm: v => String(Math.round(Number(v || 0))), fmt: v => `1 USD = ${formatNumber(v, 'IQD')} IQD` },
+        { key: 'accountId', label: 'Account', fmt: v => accountDisplayName(v) },
+        { key: 'remainingAmount', label: 'Outstanding Balance', norm: v => Number(v || 0).toFixed(2), fmt: (v, r) => formatLoanMoneyShort(v, (r && r.currency) || curr) },
+        { key: 'status', label: 'Status' },
+        { key: 'date', label: 'Date' },
+        { key: 'notes', label: 'Notes' }
+      ]) : [{ label: 'Loan Record', prev: '—', next: 'Updated' }];
+      if (changes.length === 0) return Promise.resolve([]);
+
+      const { date, time } = extractDateAndTime(new Date().toISOString());
+      const messageBody = buildLoanModifiedAlertMessage({
+        refId: loan.id,
+        title: 'Loan Updated',
+        partnerName,
+        changes,
+        updatedOutstanding: loan.remainingAmount,
+        currency: curr,
+        performedBy,
+        date,
+        time
+      });
+      const sig = changes.map(c => `${c.label}:${c.next}`).join('|');
+      return dispatchEvent({
+        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_edit:${loan.id}:${sig}:${Math.floor(Date.now() / 5000)}`,
+        eventType: 'loan_updated',
+        category: 'loans',
+        matchCategories: ['loans'],
+        messageType: 'LOAN_EDITED',
+        transactionRef: loan.id,
+        messageBody,
+        payloadMeta: { loanId: loan.id, action: 'updated', changedFields: changes.map(c => c.label) },
+        performedBy
+      });
     }
 
-    const { date, time } = extractDateAndTime(eventDate);
-    const messageBody = buildMessageD({
-      loanId: refId,
-      loanAction,
-      partyName,
-      amount,
-      remainingLoan,
-      currency: curr,
-      accountName: accName,
-      previousBalance: prevBal,
-      newBalance: newBal,
-      transactionNote: noteText,
-      performedBy,
-      date,
-      time
-    });
+    // ------------------------------------------------------------------
+    // 4. LOAN DELETED
+    // ------------------------------------------------------------------
+    if (action === 'deleted') {
+      if (!prefs.loanDelete) return Promise.resolve([]);
+      const { date, time } = extractDateAndTime(new Date().toISOString());
+      const txTypeLabel = loan.direction === 'given' ? 'Given Loan' : 'Borrowed Loan';
+      const messageBody = buildLoanDeletedAlertMessage({
+        refId: loan.id,
+        txTypeLabel,
+        deletedAmount: loan.amount,
+        currency: curr,
+        exchangeRate: loan.exchangeRate,
+        partnerName,
+        resultingOutstanding: 0,
+        performedBy,
+        date,
+        time
+      });
+      return dispatchEvent({
+        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_delete:${loan.id}`,
+        eventType: 'loan_deleted',
+        category: 'loans',
+        matchCategories: ['loans', 'reversals'],
+        messageType: 'LOAN_DELETED',
+        transactionRef: loan.id,
+        messageBody,
+        payloadMeta: { loanId: loan.id, action: 'deleted', direction: loan.direction },
+        performedBy
+      });
+    }
 
-    return dispatchEvent({
-      idempotencyKey: requestKey ? `req:${requestKey}` : idemp,
-      eventType,
-      category: 'loans',
-      matchCategories,
-      messageType: 'MESSAGE_D',
-      transactionRef: refId,
-      messageBody,
-      payloadMeta: { loanId: loan.id, action, direction: loan.direction },
-      performedBy
-    });
+    // ------------------------------------------------------------------
+    // 5. REPAYMENT EDITED (skip if no actual field changed)
+    // ------------------------------------------------------------------
+    if (action === 'repayment_updated' && repayment) {
+      if (!prefs.repaymentEdit) return Promise.resolve([]);
+      const changes = oldRepayment ? diffRecordFields(oldRepayment, repayment, [
+        { key: 'amount', label: 'Amount', norm: v => Number(v || 0).toFixed(2), fmt: (v, r) => formatLoanMoneyShort(v, (r && r.currency) || curr) },
+        { key: 'currency', label: 'Currency' },
+        { key: 'exchangeRate', label: 'Exchange Rate', norm: v => String(Math.round(Number(v || 0))), fmt: v => `1 USD = ${formatNumber(v, 'IQD')} IQD` },
+        { key: 'accountId', label: 'Account', fmt: v => accountDisplayName(v) },
+        { key: 'date', label: 'Date' },
+        { key: 'notes', label: 'Notes' }
+      ]) : [{ label: 'Repayment Record', prev: '—', next: 'Updated' }];
+      if (changes.length === 0) return Promise.resolve([]);
+
+      const { date, time } = extractDateAndTime(new Date().toISOString());
+      const messageBody = buildLoanModifiedAlertMessage({
+        refId: `${loan.id} / ${repayment.id}`,
+        title: 'Loan Repayment Updated',
+        partnerName,
+        changes,
+        updatedOutstanding: loan.remainingAmount,
+        currency: curr,
+        performedBy,
+        date,
+        time
+      });
+      const sig = changes.map(c => `${c.label}:${c.next}`).join('|');
+      return dispatchEvent({
+        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_rep_edit:${repayment.id}:${sig}:${Math.floor(Date.now() / 5000)}`,
+        eventType: 'loan_repayment_updated',
+        category: 'loans',
+        matchCategories: ['loans'],
+        messageType: 'REPAYMENT_EDITED',
+        transactionRef: `${loan.id} / ${repayment.id}`,
+        messageBody,
+        payloadMeta: { loanId: loan.id, repaymentId: repayment.id, action: 'repayment_updated', changedFields: changes.map(c => c.label) },
+        performedBy
+      });
+    }
+
+    // ------------------------------------------------------------------
+    // 6. REPAYMENT DELETED
+    // ------------------------------------------------------------------
+    if (action === 'repayment_deleted' && repayment) {
+      if (!prefs.repaymentDelete) return Promise.resolve([]);
+      const { date, time } = extractDateAndTime(new Date().toISOString());
+      const repCurr = repayment.currency === 'USD' ? 'USD' : curr;
+      const messageBody = buildLoanDeletedAlertMessage({
+        refId: `${loan.id} / ${repayment.id}`,
+        txTypeLabel: 'Loan Repayment',
+        deletedAmount: repayment.amount,
+        currency: repCurr,
+        exchangeRate: repayment.exchangeRate || loan.exchangeRate,
+        partnerName,
+        resultingOutstanding: loan.remainingAmount,
+        performedBy,
+        date,
+        time
+      });
+      return dispatchEvent({
+        idempotencyKey: requestKey ? `req:${requestKey}` : `loan_repay_delete:${repayment.id}`,
+        eventType: 'loan_repayment_deleted',
+        category: 'loans',
+        matchCategories: ['loans', 'reversals'],
+        messageType: 'REPAYMENT_DELETED',
+        transactionRef: `${loan.id} / ${repayment.id}`,
+        messageBody,
+        payloadMeta: { loanId: loan.id, repaymentId: repayment.id, action: 'repayment_deleted' },
+        performedBy
+      });
+    }
+
+    return Promise.resolve([]);
   }
 
   // G: Opening Balance Changed (one notification per actually-changed account)

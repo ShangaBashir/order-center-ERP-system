@@ -121,6 +121,17 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+app.use('/fonts/noto-arabic', express.static(
+  path.join(path.dirname(require.resolve('@fontsource/noto-sans-arabic/package.json')), 'files'),
+  {
+    maxAge: '365d',
+    immutable: true,
+    setHeaders: (res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+  }
+));
+
 app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders: (res, filePath) => {
     if (filePath.endsWith('index.html')) {
@@ -729,13 +740,34 @@ app.get('/api/accounts/:accountId/statement/pdf', authMiddleware, requireFeature
   }
 });
 
-// Server-side A4 Vector PDF: Partners, Equity & Loans Register
-app.get('/api/reports/partners/pdf', authMiddleware, async (req, res) => {
+// Authoritative operating analytics & category breakdown (single source of truth matching Analytics PDF)
+app.get('/api/analytics', authMiddleware, (req, res) => {
   try {
+    const { from, to } = req.query || {};
+    const analytics = db.getOperatingAnalytics({
+      fromDate: from || '',
+      toDate: to || ''
+    });
+    res.json({ analytics });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message || 'Failed to compute analytics.' });
+  }
+});
+
+// Server-side A4 Vector PDF: Partners, Equity & Loans Register
+app.get('/api/reports/partners/pdf', authMiddleware, requireFeature('feature_pdf_statements'), async (req, res) => {
+  try {
+    const { from, to } = req.query || {};
     const sort = req.query && req.query.sort === 'asc' ? 'asc' : 'desc';
-    const pdfBuffer = await renderPartnersReportPdf(db, { generatedBy: req.user.name, sort });
+    const pdfBuffer = await renderPartnersReportPdf(db, {
+      generatedBy: req.user.name,
+      sort,
+      fromDate: from || '',
+      toDate: to || ''
+    });
     const today = new Date().toISOString().slice(0, 10);
-    const filename = `OrderCenter_Partners_Loans_Report_${today}.pdf`;
+    const rangeTag = (from || to) ? `_${from || 'ALL'}_to_${to || today}` : `_${today}`;
+    const filename = `OrderCenter_Partners_Loans_Report${rangeTag}.pdf`;
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Length', pdfBuffer.length);
@@ -749,11 +781,17 @@ app.get('/api/reports/partners/pdf', authMiddleware, async (req, res) => {
 });
 
 // Server-side A4 Vector PDF: Financial Analytics (Income & Expense Report)
-app.get('/api/reports/analytics/pdf', authMiddleware, async (req, res) => {
+app.get('/api/reports/analytics/pdf', authMiddleware, requireFeature('feature_pdf_statements'), async (req, res) => {
   try {
-    const pdfBuffer = await renderAnalyticsReportPdf(db, { generatedBy: req.user.name });
+    const { from, to } = req.query || {};
+    const pdfBuffer = await renderAnalyticsReportPdf(db, {
+      generatedBy: req.user.name,
+      fromDate: from || '',
+      toDate: to || ''
+    });
     const today = new Date().toISOString().slice(0, 10);
-    const filename = `OrderCenter_Financial_Analytics_${today}.pdf`;
+    const rangeTag = (from || to) ? `_${from || 'ALL'}_to_${to || today}` : `_${today}`;
+    const filename = `OrderCenter_Financial_Analytics${rangeTag}.pdf`;
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Length', pdfBuffer.length);
